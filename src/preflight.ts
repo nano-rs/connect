@@ -9,10 +9,10 @@ import {
   originOfUrl,
   parseSemver,
 } from "./core/endpoints.js";
-import { probeIngestHealth, probeOtlpEndpoints } from "./core/ingest.js";
+import { type IngestHealthReport, probeIngestHealth, probeOtlpEndpoints } from "./core/ingest.js";
 import { unauthenticatedVectorWarning, validateHost, validatePort } from "./core/target.js";
 import { probeNativeTls, probeTcpPort, probeVectorGrpcHealth } from "./core/tlsProbe.js";
-import { NanoApiError } from "./core/types.js";
+import { type IngestEndpointResponse, NanoApiError } from "./core/types.js";
 import { type NanoUplink, resolveMtls } from "./core/uplink.js";
 
 /**
@@ -37,7 +37,8 @@ export async function preflightNativeUplink(uplink: NanoUplink, baseUrl: string)
     const grpc = await probeVectorGrpcHealth(uplink.target, {
       cert,
       key,
-      ...(ca ? { ca, verifyServer: true } : { verifyServer: false }),
+      ...(ca ? { ca } : {}),
+      verifyServer: true,
     });
     if (grpc.status === "serving") {
       log.info(
@@ -63,7 +64,8 @@ export async function preflightNativeUplink(uplink: NanoUplink, baseUrl: string)
     const probe = await probeNativeTls(uplink.target, {
       cert,
       key,
-      ...(ca ? { ca, verifyServer: true } : { verifyServer: false }),
+      ...(ca ? { ca } : {}),
+      verifyServer: true,
     });
     if (probe.status === "ok") {
       log.info(`${where} accepted your mTLS client certificate.`);
@@ -104,6 +106,106 @@ export async function preflightNativeUplink(uplink: NanoUplink, baseUrl: string)
   // Handshake succeeded with no client certificate — the port is genuinely open to anyone.
   const warning = unauthenticatedVectorWarning(baseUrl, uplink.target.host, uplink.target.port);
   if (warning) log.warn(warning);
+}
+
+export interface ResolveIngestHealthOptions {
+  appUrl: string;
+  serverVersion?: string;
+  ingestUrl?: string;
+  ingestBase?: string;
+  discoveredEndpoint?: Pick<IngestEndpointResponse, "base_url" | "hec_url"> & { configured?: boolean };
+  /** Override the default nano/spool direct ingest port (`18080`), primarily for tests. */
+  spoolFallbackPort?: number;
+}
+
+export interface ResolvedIngestHealth {
+  ingestOrigin: string;
+  hecOrigin: string;
+  health: IngestHealthReport;
+  fellBackToSpoolPort: boolean;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return h === "localhost" || h === "::1" || h === "[::1]" || h === "0.0.0.0" || h.startsWith("127.");
+}
+
+/**
+ * Resolve ingest & HEC origins and probe their health. When talking to a `nano/spool` version
+ * (`>= 2.5.0-rc.1`) whose `/api/log-sources/ingest-endpoint` reports `base_url == app` with
+ * `hec_port == 8088` while `base_url/readyz` does not return `nano/spool` JSON, probes
+ * `<host>:18080/readyz` before failing so single-VM / default deployments work seamlessly while
+ * keeping full ClickHouse backwards compatibility.
+ */
+export async function resolveAndProbeIngestHealth(
+  opts: ResolveIngestHealthOptions,
+): Promise<ResolvedIngestHealth> {
+  const appOrigin = originOfUrl(opts.appUrl);
+  const hasExplicitIngest = Boolean(opts.ingestUrl || opts.ingestBase);
+  let ingestOrigin: string | undefined;
+  let hecOrigin: string | undefined;
+
+  if (opts.ingestUrl) {
+    ingestOrigin = originOfUrl(opts.ingestUrl);
+  } else if (opts.ingestBase) {
+    ingestOrigin = originOfUrl(opts.ingestBase);
+  }
+
+  let epBaseOrigin: string | undefined;
+  let epBasePort: string | undefined;
+  let epHecPort: string | undefined;
+  if (opts.discoveredEndpoint) {
+    const baseUrl = new URL(opts.discoveredEndpoint.base_url);
+    const hecUrl = new URL(opts.discoveredEndpoint.hec_url);
+    epBaseOrigin = baseUrl.origin;
+    epBasePort = baseUrl.port;
+    epHecPort = hecUrl.port;
+    if (!ingestOrigin) ingestOrigin = epBaseOrigin;
+    hecOrigin = opts.ingestBase && epBasePort === epHecPort ? ingestOrigin : hecUrl.origin;
+  }
+
+  const appUrlObj = new URL(opts.appUrl);
+  const formattedHost =
+    appUrlObj.hostname.includes(":") && !appUrlObj.hostname.startsWith("[")
+      ? `[${appUrlObj.hostname}]`
+      : appUrlObj.hostname;
+  const fallbackPort = opts.spoolFallbackPort ?? NANO_SPOOL_INGEST_PORT;
+  const spoolFallback = `${appUrlObj.protocol}//${formattedHost}:${fallbackPort}`;
+
+  if (!ingestOrigin) {
+    ingestOrigin = isNanoSpoolVersion(opts.serverVersion) ? spoolFallback : appOrigin;
+  }
+  if (!hecOrigin) hecOrigin = ingestOrigin;
+
+  let health = await probeIngestHealth(ingestOrigin, hecOrigin);
+  let fellBackToSpoolPort = false;
+
+  const sameAsApp =
+    epBaseOrigin === appOrigin ||
+    (opts.discoveredEndpoint?.configured === false &&
+      epBaseOrigin !== undefined &&
+      isLoopbackHost(new URL(epBaseOrigin).hostname) &&
+      isLoopbackHost(appUrlObj.hostname) &&
+      epBasePort === appUrlObj.port);
+
+  if (
+    !hasExplicitIngest &&
+    isNanoSpoolVersion(opts.serverVersion) &&
+    !health.isNanoSpool &&
+    sameAsApp &&
+    epHecPort === "8088" &&
+    spoolFallback !== ingestOrigin
+  ) {
+    const fallbackHealth = await probeIngestHealth(spoolFallback, spoolFallback);
+    if (fallbackHealth.isNanoSpool) {
+      ingestOrigin = spoolFallback;
+      hecOrigin = spoolFallback;
+      health = fallbackHealth;
+      fellBackToSpoolPort = true;
+    }
+  }
+
+  return { ingestOrigin, hecOrigin, health, fellBackToSpoolPort };
 }
 
 export interface PreflightCommandOptions {
@@ -163,27 +265,14 @@ export async function runPreflightOrHealth(opts: PreflightCommandOptions): Promi
   }
 
   // 2. Discover ingest endpoints (HTTP, HEC, OTLP)
-  let ingestOrigin: string | undefined;
-  let hecOrigin: string | undefined;
   let tokenDelivery: string | undefined;
-  if (opts.ingestUrl) {
-    ingestOrigin = originOfUrl(opts.ingestUrl);
-  } else if (opts.ingestBase) {
-    ingestOrigin = originOfUrl(opts.ingestBase);
-  }
-
+  let discoveredEndpoint: IngestEndpointResponse | undefined;
   if (conn.apiKey) {
     try {
-      const ep = await client.ingestEndpoint();
-      tokenDelivery = ep.token_delivery;
-      if (!ingestOrigin) ingestOrigin = originOfUrl(ep.base_url);
-      const epBasePort = new URL(ep.base_url).port;
-      const epHecPort = new URL(ep.hec_url).port;
-      hecOrigin = opts.ingestBase && epBasePort === epHecPort
-        ? ingestOrigin
-        : originOfUrl(ep.hec_url);
+      discoveredEndpoint = await client.ingestEndpoint();
+      tokenDelivery = discoveredEndpoint.token_delivery;
       log.info(
-        `Ingest endpoint: base=${ep.base_url}, hec=${ep.hec_url}, token_delivery=${ep.token_delivery}`,
+        `Ingest endpoint: base=${discoveredEndpoint.base_url}, hec=${discoveredEndpoint.hec_url}, token_delivery=${discoveredEndpoint.token_delivery}`,
       );
     } catch (err) {
       log.warn(
@@ -192,17 +281,18 @@ export async function runPreflightOrHealth(opts: PreflightCommandOptions): Promi
     }
   }
 
-  if (!ingestOrigin) {
-    const u = new URL(conn.baseUrl);
-    const formattedHost = u.hostname.includes(":") ? `[${u.hostname}]` : u.hostname;
-    ingestOrigin = isNanoSpoolVersion(serverVersion)
-      ? `${u.protocol}//${formattedHost}:${NANO_SPOOL_INGEST_PORT}`
-      : conn.baseUrl;
+  // 3. Ingest front-door health (/readyz, /health, /services/collector/health) with :18080 nano/spool fallback
+  const resolved = await resolveAndProbeIngestHealth({
+    appUrl: conn.baseUrl,
+    serverVersion,
+    ingestUrl: opts.ingestUrl,
+    ingestBase: opts.ingestBase,
+    discoveredEndpoint,
+  });
+  const { ingestOrigin, hecOrigin, health: ingestHealth } = resolved;
+  if (resolved.fellBackToSpoolPort) {
+    log.info(`Detected nano/spool direct ingest at ${ingestOrigin}.`);
   }
-  if (!hecOrigin) hecOrigin = ingestOrigin;
-
-  // 3. Ingest front-door health (/readyz, /health, /services/collector/health)
-  const ingestHealth = await probeIngestHealth(ingestOrigin, hecOrigin);
   if (ingestHealth.isNanoSpool) {
     const backend = `nano/spool (${ingestHealth.origin})`;
     if (ingestHealth.ready) {
@@ -321,11 +411,16 @@ export async function runPreflightOrHealth(opts: PreflightCommandOptions): Promi
       } else {
         const cert = readFileSync(mtls.source.crt, "utf8");
         const key = readFileSync(mtls.source.key, "utf8");
-        const ca = mtls.source.ca ? readFileSync(mtls.source.ca, "utf8") : mtls.source.caPem;
+        const ca = mtls.config.caFile
+          ? mtls.source.ca
+            ? readFileSync(mtls.source.ca, "utf8")
+            : mtls.source.caPem
+          : undefined;
         const grpc = await probeVectorGrpcHealth(target, {
           cert,
           key,
-          ...(ca ? { ca, verifyServer: true } : { verifyServer: false }),
+          ...(ca ? { ca } : {}),
+          verifyServer: true,
         });
         if (grpc.status === "serving") {
           log.info(`Vector Native ${host}:${port}: mTLS + gRPC HealthCheck SERVING (grpc-status=0).`);

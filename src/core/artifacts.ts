@@ -22,8 +22,17 @@ export function writeArtifacts(
   const written: string[] = [];
   for (const [name, content] of Object.entries(files)) {
     const path = join(target, name);
-    // Names may be nested (e.g. "tls/client.key").
-    mkdirSync(dirname(path), { recursive: true });
+    // Names may be nested (e.g. "tls/client.key"); private subdirectories stay 0700.
+    const parent = dirname(path);
+    const isPrivateSubdir =
+      parent !== target &&
+      (secret.has(name) || name.startsWith("tls/") || name.startsWith("secrets/"));
+    if (isPrivateSubdir) {
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      chmodSync(parent, 0o700);
+    } else {
+      mkdirSync(parent, { recursive: true });
+    }
     if (secret.has(name)) {
       writeFileSync(path, content, { mode: 0o600 });
       chmodSync(path, 0o600);

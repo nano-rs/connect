@@ -47,4 +47,11 @@ host_check ingest.nano.example
 if (host_check 'bad host' 2>/dev/null); then exit 1; fi
 [ "$(format_host_port 127.0.0.1 6000)" = 127.0.0.1:6000 ]
 [ "$(format_host_port ::1 6000)" = '[::1]:6000' ]
+if command -v openssl >/dev/null 2>&1; then
+  tmp_nb=$(mktemp -d "${TMPDIR:-/tmp}/connect-unit-nb.XXXXXXXX")
+  trap 'rm -rf "$tmp_nb"' EXIT
+  openssl ecparam -name prime256v1 -genkey -noout -out "$tmp_nb/k.key" 2>/dev/null
+  openssl req -x509 -new -key "$tmp_nb/k.key" -subj /CN=unit-nb -not_before 20990105030405Z -not_after 20990106030405Z -out "$tmp_nb/c.crt" 2>/dev/null
+  [ "$(x509_not_before_utc "$tmp_nb/c.crt")" = 20990105030405 ]
+fi
 printf 'PASS: JSON extraction/escaping and path units (%s)\n' "$BASH_VERSION"

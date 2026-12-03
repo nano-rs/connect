@@ -309,6 +309,18 @@ port_of() {
 is_loopback_host() {
   case "$1" in localhost|127.*|\[::1\]|::1|0.0.0.0) return 0 ;; *) return 1 ;; esac
 }
+# Return 0 iff origin/readyz responds 200 or 503 with nano/spool JSON containing boolean "ready".
+probe_nanospool_readyz() {
+  local origin=$1 r_ready=''
+  probe_http GET "$origin/readyz" '' none || :
+  if [ "$HTTP_CODE" = 200 ] || [ "$HTTP_CODE" = 503 ]; then
+    r_ready=$(get ready "$RESPONSE" || :)
+    if [ "$r_ready" = true ] || [ "$r_ready" = false ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
 # Ingest destination. Supports both nano/spool (single-VM :18080 direct ingest or edge HTTPS
 # serving /ingest, /services/collector/event, /otlp/v1/*, /health, /readyz) and ClickHouse
 # (enterprise dedicated frontend or open-core app host + :8088 HEC). Precedence:
@@ -337,15 +349,42 @@ resolve_ingest() {
     fi
   fi
   if [ -z "$INGEST_URL" ]; then
+    hec_port=$(port_of "$hec"); base_port=$(port_of "$base")
     if [ -n "$INGEST_BASE" ]; then from=$INGEST_BASE
     elif [ -n "$dedicated" ]; then from=$dedicated; note "Dedicated ingest frontend: $dedicated"
     elif [ "$discovered" = 0 ] && [ "$edition" != open ] && [ -n "$API_KEY" ]; then
       fail 'Cannot read the ingest endpoint (GET /api/log-sources/ingest-endpoint needs log_sources:view). Enterprise deployments ingest on a dedicated host: pass --ingest-base https://ingest.<domain> (or --ingest-url)'
     else
       from=$app
-      [ "$edition" != enterprise ] || note 'Enterprise instance reports no dedicated ingest base (NANO_INGEST_PUBLIC_BASE_URL); using the app host. Pass --ingest-base to use your ingest frontend'
+      # Resilient nano/spool fallback: when connected to a nano/spool version (>= 2.5.0-rc.1)
+      # and /api/log-sources/ingest-endpoint advertises base_url == app with hec_port == 8088
+      # while base_url/readyz does not return nano/spool JSON, probe <host>:18080/readyz first.
+      if is_nanospool_version "$SERVER_VERSION"; then
+        local same_app=0
+        if [ "$discovered" = 0 ]; then
+          same_app=1
+        elif [ -n "$base" ] && [ "$hec_port" = 8088 ]; then
+          if [ "$(origin_of "$base")" = "$app" ]; then
+            same_app=1
+          elif [ "$configured" != true ] && is_loopback_host "$(host_of "$base")" && is_loopback_host "$(host_of "$app")" && [ "$base_port" = "$(port_of "$app")" ]; then
+            same_app=1
+          fi
+        fi
+        if [ "$same_app" = 1 ]; then
+          local spool_fallback
+          spool_fallback="${app%%://*}://$(host_of "$app"):18080"
+          if [ "$spool_fallback" != "$app" ] && ! probe_nanospool_readyz "$app" && probe_nanospool_readyz "$spool_fallback"; then
+            from=$spool_fallback; base=$spool_fallback; hec=$spool_fallback
+            hec_port=18080; base_port=18080
+            note "Detected nano/spool direct ingest: $spool_fallback"
+          fi
+        fi
+      fi
+      if [ "$from" = "$app" ] && [ "$edition" = enterprise ]; then
+        note 'Enterprise instance reports no dedicated ingest base (NANO_INGEST_PUBLIC_BASE_URL); using the app host. Pass --ingest-base to use your ingest frontend'
+      fi
     fi
-    hec_port=$(port_of "$hec"); base_port=$(port_of "$base"); from_port=$(port_of "$from")
+    from_port=$(port_of "$from")
     case "$TRANSPORT" in
       http) INGEST_URL=$from/ingest ;;
       otlp) INGEST_URL=$from/otlp ;;
@@ -431,8 +470,27 @@ discover_vector_native() {
     fi
   fi
 }
+# Parse an X.509 certificate's notBefore timestamp into a comparable 14-digit UTC string (YYYYMMDDHHMMSS).
+x509_not_before_utc() {
+  local raw
+  raw=$(openssl x509 -in "$1" -noout -startdate 2>/dev/null) || return 1
+  raw=${raw#notBefore=}
+  printf '%s\n' "$raw" | LC_ALL=C awk '
+    BEGIN {
+      m["Jan"]=1; m["Feb"]=2; m["Mar"]=3; m["Apr"]=4; m["May"]=5; m["Jun"]=6
+      m["Jul"]=7; m["Aug"]=8; m["Sep"]=9; m["Oct"]=10; m["Nov"]=11; m["Dec"]=12
+    }
+    NF == 5 && ($5 == "GMT" || $5 == "UTC") && ($1 in m) {
+      if (split($3, t, ":") == 3) {
+        printf "%04d%02d%02d%02d%02d%02d\n", $4+0, m[$1], $2+0, t[1]+0, t[2]+0, t[3]+0
+        ok = 1
+      }
+    }
+    END { exit !ok }
+  '
+}
 # Validate and resolve an mTLS client bundle for nano/spool Vector Native v2 (:6000).
-# Mandatory mTLS (zero plaintext mode): fails closed if client cert/key are missing, expired, or mismatched.
+# Mandatory mTLS (zero plaintext mode): fails closed if client cert/key are missing, not yet valid, expired, or mismatched.
 resolve_mtls_bundle() {
   MTLS_CRT=''; MTLS_KEY=''; MTLS_CA=''; MTLS_USE_CA=0
   [ -n "$MTLS_DIR" ] || fail 'Vector Native v2 (:6000) requires mandatory mTLS; pass --mtls-dir <dir> containing client.crt, client.key, and ca.crt/server-ca.crt (or use --transport hec|http)'
@@ -458,42 +516,54 @@ resolve_mtls_bundle() {
       fail "No unambiguous client certificate pair found in $MTLS_DIR (expected client.crt + client.key or a single <sender>.crt + <sender>.key)"
     fi
   fi
-  local explicit_server_ca=0
-  if [ -f "$MTLS_DIR/server-ca.crt" ]; then
-    MTLS_CA=$MTLS_DIR/server-ca.crt; explicit_server_ca=1
-  elif [ -f "$MTLS_DIR/ca.crt" ]; then
-    MTLS_CA=$MTLS_DIR/ca.crt
-  elif [ -n "${VN_SERVER_CA_PEM:-}" ]; then
-    printf '%s\n' "$VN_SERVER_CA_PEM" | atomic "$WORK/server-ca.crt"
-    MTLS_CA=$WORK/server-ca.crt; explicit_server_ca=1
-  fi
+  local has_openssl=0 is_legacy_tenant=0
   if command -v openssl >/dev/null 2>&1; then
+    has_openssl=1
     openssl x509 -in "$MTLS_CRT" -noout >/dev/null 2>&1 || fail "Invalid X.509 client certificate: $MTLS_CRT"
+    local nb_utc='' now_utc=''
+    if nb_utc=$(x509_not_before_utc "$MTLS_CRT"); then
+      now_utc=$(date -u '+%Y%m%d%H%M%S')
+      if [[ "$nb_utc" > "$now_utc" ]]; then
+        fail "Client certificate is not yet valid (check host clock skew): $MTLS_CRT"
+      fi
+    fi
     openssl x509 -in "$MTLS_CRT" -noout -checkend 0 >/dev/null 2>&1 || fail "Client certificate is expired: $MTLS_CRT"
-    local cert_pub key_pub
+    local cert_pub key_pub cert_subj
     cert_pub=$(openssl x509 -in "$MTLS_CRT" -pubkey -noout 2>/dev/null) || fail "Cannot read client certificate public key: $MTLS_CRT"
     key_pub=$(openssl pkey -in "$MTLS_KEY" -pubout 2>/dev/null) || fail "Invalid client private key: $MTLS_KEY"
     [ "$cert_pub" = "$key_pub" ] || fail 'Client certificate and private key do not match'
-    if [ -n "$MTLS_CA" ]; then
-      openssl x509 -in "$MTLS_CA" -noout >/dev/null 2>&1 || fail "Invalid CA certificate: $MTLS_CA"
+    cert_subj=$(openssl x509 -in "$MTLS_CRT" -noout -subject 2>/dev/null || :)
+    case "$cert_subj" in *@*) is_legacy_tenant=1 ;; esac
+  fi
+  # Resolve server CA in strict priority:
+  #   server-ca.crt > non-client-CA ca.crt > live API VN_SERVER_CA_PEM > none (system CAs).
+  # Never let a client-CA ca.crt shadow VN_SERVER_CA_PEM or get written to tls/ca.crt.
+  if [ -f "$MTLS_DIR/server-ca.crt" ]; then
+    if [ "$has_openssl" = 1 ]; then
+      openssl x509 -in "$MTLS_DIR/server-ca.crt" -noout >/dev/null 2>&1 || fail "Invalid CA certificate: $MTLS_DIR/server-ca.crt"
     fi
-    if [ "$explicit_server_ca" = 1 ]; then
-      MTLS_USE_CA=1
-    elif [ -n "$MTLS_CA" ]; then
-      local cert_subj ca_subj
-      cert_subj=$(openssl x509 -in "$MTLS_CRT" -noout -subject 2>/dev/null || :)
-      ca_subj=$(openssl x509 -in "$MTLS_CA" -noout -subject 2>/dev/null || :)
-      case "$cert_subj" in
-        *@*) MTLS_USE_CA=0 ;; # Legacy SaaS tenant bundle: server uses public CA
-        *)
-          case "$ca_subj" in
-            *nano-vector-client-ca:*) MTLS_USE_CA=0 ;;
-            *) MTLS_USE_CA=1 ;;
-          esac ;;
-      esac
+    MTLS_CA=$MTLS_DIR/server-ca.crt; MTLS_USE_CA=1
+  elif [ -f "$MTLS_DIR/ca.crt" ]; then
+    if [ "$has_openssl" = 1 ]; then
+      openssl x509 -in "$MTLS_DIR/ca.crt" -noout >/dev/null 2>&1 || fail "Invalid CA certificate: $MTLS_DIR/ca.crt"
+      local ca_subj
+      ca_subj=$(openssl x509 -in "$MTLS_DIR/ca.crt" -noout -subject 2>/dev/null || :)
+      if [ "$is_legacy_tenant" = 0 ]; then
+        case "$ca_subj" in
+          *nano-vector-client-ca:*) ;; # Per-sender client CA; skip as server CA
+          *) MTLS_CA=$MTLS_DIR/ca.crt; MTLS_USE_CA=1 ;;
+        esac
+      fi
+    else
+      MTLS_CA=$MTLS_DIR/ca.crt; MTLS_USE_CA=1
     fi
-  elif [ -n "$MTLS_CA" ]; then
-    MTLS_USE_CA=1
+  fi
+  if [ "$MTLS_USE_CA" = 0 ] && [ -n "${VN_SERVER_CA_PEM:-}" ]; then
+    printf '%s\n' "$VN_SERVER_CA_PEM" | atomic "$WORK/server-ca.crt"
+    if [ "$has_openssl" = 1 ]; then
+      openssl x509 -in "$WORK/server-ca.crt" -noout >/dev/null 2>&1 || fail 'Invalid server CA certificate from API'
+    fi
+    MTLS_CA=$WORK/server-ca.crt; MTLS_USE_CA=1
   fi
 }
 # Format host:port, bracketing bare IPv6 literals.
@@ -517,13 +587,13 @@ probe_vector_native_grpc() {
     --request POST --header "@$hdrs" --data-binary "@$WORK/grpc-empty" \
     --dump-header "$WORK/grpc-resp-headers" --output "$body" --write-out '%{http_code}')
   if [ "$mode" = anon ]; then
-    if [ -n "${MTLS_CA:-}" ]; then curl_args+=(--cacert "$MTLS_CA")
-    else curl_args+=(--insecure)
-    fi
-  else
     if [ "${MTLS_USE_CA:-0}" = 1 ] && [ -n "${MTLS_CA:-}" ]; then curl_args+=(--cacert "$MTLS_CA")
     else curl_args+=(--insecure)
     fi
+  else
+    # Authenticated mTLS: NEVER pass --insecure. When no custom server CA is configured,
+    # omit both --cacert and --insecure so curl verifies the server against system CAs.
+    if [ "${MTLS_USE_CA:-0}" = 1 ] && [ -n "${MTLS_CA:-}" ]; then curl_args+=(--cacert "$MTLS_CA"); fi
     curl_args+=(--cert "$MTLS_CRT" --key "$MTLS_KEY")
   fi
   if code=$(curl "${curl_args[@]}" "$url" 2> "$err"); then rc=0; else rc=$?; fi
@@ -537,7 +607,7 @@ probe_vector_native_grpc() {
   local msg
   msg=$(cat "$err" 2>/dev/null || :)
   case "$rc" in
-    60|77) GRPC_PROBE_STATE=server-ca-error ;;
+    51|60|77) GRPC_PROBE_STATE=server-ca-error ;;
     35|56|58) GRPC_PROBE_STATE=rejected ;;
     7|28|6) GRPC_PROBE_STATE=unreachable ;;
     *)
@@ -1681,7 +1751,7 @@ main() {
         private_dir "$OUT/tls"
         atomic "$OUT/tls/client.crt" < "$MTLS_CRT"
         atomic "$OUT/tls/client.key" < "$MTLS_KEY"
-        if [ -n "$MTLS_CA" ]; then atomic "$OUT/tls/ca.crt" < "$MTLS_CA"; fi
+        if [ "${MTLS_USE_CA:-0}" = 1 ] && [ -n "$MTLS_CA" ]; then atomic "$OUT/tls/ca.crt" < "$MTLS_CA"; fi
         if [ "$DEPLOY_PARSERS" = 1 ]; then
           { cat "$WORK/agent-types"; awk '{print $1}' "$WORK/selected"; [ -z "$FILES" ] || printf '%s\n' "$FILE_SOURCE"; } | sort -u > "$WORK/wanted"
           while IFS= read -r st; do

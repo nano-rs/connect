@@ -341,4 +341,95 @@ with tempfile.TemporaryDirectory(prefix='connect-tests-') as td:
     finally:
         srv.close()
 
+    # --- Fable audit regression tests (P0-A4, P1-A6, P0-A5, P2-A5) ---
+    # Generate distinct server CA, nano/spool per-sender client CA, legacy SaaS bundle, and future-dated cert
+    cli_ca_key=tmp/'cli-ca.key'; cli_ca_crt=tmp/'cli-ca.crt'
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(cli_ca_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','req','-x509','-new','-key',str(cli_ca_key),'-days','2','-subj','/O=nano/CN=nano-vector-client-ca:edge-1','-out',str(cli_ca_crt)],check=True,capture_output=True)
+    server_ca_pem=ca_crt.read_text(); client_ca_pem=cli_ca_crt.read_text()
+
+    # (a) [P0-A4] Authenticated mTLS probe NEVER passes --insecure; without a server CA, fails closed with server-ca-error
+    no_ca_dir=tmp/'mtls-no-ca'; no_ca_dir.mkdir()
+    shutil.copy(cli_crt,no_ca_dir/'client.crt'); shutil.copy(cli_key,no_ca_dir/'client.key')
+    reset()
+    p=run('preflight','--transport','native','--mtls-dir',str(no_ca_dir),'--vector-host','127.0.0.1','--vector-port','6000',
+          extra=dict(spool,MOCK_MTLS_REQUIRE_CACERT='1'),ok=False)
+    assert 'server-ca-error' in p.stderr,p.stderr
+    gcalls=state()['grpc_calls']
+    mtls_calls=[g for g in gcalls if g['mode']=='mtls']
+    assert len(mtls_calls)==1 and mtls_calls[0]['insecure'] is False and mtls_calls[0]['cacert'] is None,gcalls
+
+    # (b) [P1-A6] Client-CA ca.crt (CN=nano-vector-client-ca:edge-1) + live VN_SERVER_CA_PEM:
+    # must pick VN_SERVER_CA_PEM (never shadow with client-CA or write client-CA to tls/ca.crt)
+    shadow_dir=tmp/'mtls-client-ca'; shadow_dir.mkdir()
+    shutil.copy(cli_ca_crt,shadow_dir/'ca.crt'); shutil.copy(cli_crt,shadow_dir/'client.crt'); shutil.copy(cli_key,shadow_dir/'client.key')
+    reset()
+    p=run('preflight','--transport','native','--mtls-dir',str(shadow_dir),'--vector-host','127.0.0.1','--vector-port','6000',
+          extra=dict(spool,MOCK_VN_SERVER_CA=server_ca_pem,MOCK_MTLS_REQUIRE_CACERT='1'))
+    assert 'mTLS + gRPC HealthCheck SERVING' in p.stdout,p.stdout
+    gcalls=state()['grpc_calls']
+    assert all(g['insecure'] is False for g in gcalls if g['mode']=='mtls'),gcalls
+    assert all(g['cacert_pem'] and g['cacert_pem'].strip()==server_ca_pem.strip() for g in gcalls),gcalls
+    run('add-source','--sources','cisco_asa','--transport','native','--mtls-dir',str(shadow_dir),'--vector-host','127.0.0.1',
+        extra=dict(spool,MOCK_VN_SERVER_CA=server_ca_pem,MOCK_MTLS_REQUIRE_CACERT='1'))
+    assert (tmp/'out/tls/ca.crt').read_text().strip()==server_ca_pem.strip()
+    assert (tmp/'out/tls/ca.crt').read_text().strip()!=client_ca_pem.strip()
+    assert config()['sinks']['nano_vector']['tls']['ca_file']=='/etc/vector/tls/ca.crt'
+    # Client-CA ca.crt WITHOUT VN_SERVER_CA_PEM: never passes client-CA to --cacert (anon or mtls), never writes tls/ca.crt
+    reset()
+    run('preflight','--transport','native','--mtls-dir',str(shadow_dir),'--vector-host','127.0.0.1','--vector-port','6000',extra=spool)
+    gcalls=state()['grpc_calls']
+    assert all(g['cacert'] is None for g in gcalls),gcalls
+    assert all(g['insecure'] is False for g in gcalls if g['mode']=='mtls'),gcalls
+    run('add-source','--sources','cisco_asa','--transport','native','--mtls-dir',str(shadow_dir),'--vector-host','127.0.0.1',extra=spool)
+    assert not (tmp/'out/tls/ca.crt').exists()
+    assert 'ca_file' not in config()['sinks']['nano_vector']['tls']
+
+    # (c) [P1-A6] Legacy SaaS client-CA ca.crt (CN=vector-client@nano.test) without serverCaPem:
+    # omits ca_file, never passes client-CA to --cacert on anon or mtls, uses system CA on mtls, never writes tls/ca.crt
+    legacy_dir=tmp/'mtls-legacy'; legacy_dir.mkdir()
+    leg_ca_key=tmp/'leg-ca.key'; leg_cli_key=legacy_dir/'client.key'; leg_cli_csr=tmp/'leg-cli.csr'; leg_cli_crt=legacy_dir/'client.crt'; leg_ca_crt=legacy_dir/'ca.crt'
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(leg_ca_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','req','-x509','-new','-key',str(leg_ca_key),'-days','2','-subj','/O=nano/CN=nano-saas-client-ca','-out',str(leg_ca_crt)],check=True,capture_output=True)
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(leg_cli_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','req','-new','-key',str(leg_cli_key),'-subj','/CN=vector-client@nano.test','-out',str(leg_cli_csr)],check=True,capture_output=True)
+    subprocess.run(['openssl','x509','-req','-in',str(leg_cli_csr),'-CA',str(leg_ca_crt),'-CAkey',str(leg_ca_key),'-CAcreateserial','-CAserial',str(tmp/'leg.srl'),'-days','2','-out',str(leg_cli_crt)],check=True,capture_output=True)
+    reset()
+    p=run('preflight','--transport','native','--mtls-dir',str(legacy_dir),'--vector-host','nano.test','--vector-port','6000')
+    assert 'mTLS + gRPC HealthCheck SERVING' in p.stdout,p.stdout
+    gcalls=state()['grpc_calls']
+    assert all(g['cacert'] is None for g in gcalls),gcalls
+    assert all(g['insecure'] is False for g in gcalls if g['mode']=='mtls'),gcalls
+    run('add-source','--sources','cisco_asa','--transport','native','--mtls-dir',str(legacy_dir),'--vector-host','nano.test')
+    assert not (tmp/'out/tls/ca.crt').exists()
+    assert 'ca_file' not in config()['sinks']['nano_vector']['tls']
+
+    # (d) [P0-A5] Resilient nano/spool :18080/readyz fallback when ingest-endpoint advertises base_url == app + hec_port == 8088
+    spool_8088=dict(spool,MOCK_INGEST_BASE='http://127.0.0.1:3000',MOCK_HEC_URL='http://127.0.0.1:8088',
+                    MOCK_CONFIGURED_FALSE='1',MOCK_READYZ_ONLY_18080='1')
+    reset()
+    p=run('add-source','--sources','cisco_asa',extra=spool_8088)
+    assert sink_url()=='http://127.0.0.1:18080',sink_url()
+    assert 'Detected nano/spool direct ingest: http://127.0.0.1:18080' in p.stdout,p.stdout
+    run('add-source','--sources','cisco_asa','--transport','http',extra=spool_8088)
+    assert sink_url()=='http://127.0.0.1:18080/ingest',sink_url()
+    p=run('health',extra=spool_8088)
+    assert 'Ingest nano/spool (http://127.0.0.1:18080/readyz): ready' in p.stdout,p.stdout
+    # Full ClickHouse compat: 2.0.38 with base_url == app + hec_port == 8088 MUST NOT fall back to :18080
+    ch_8088={'MOCK_VERSION':'2.0.38','NANO_URL':'http://127.0.0.1:3000','MOCK_INGEST_BASE':'http://127.0.0.1:3000',
+             'MOCK_HEC_URL':'http://127.0.0.1:8088','MOCK_CONFIGURED_FALSE':'1'}
+    reset()
+    run('add-source','--sources','cisco_asa',extra=ch_8088)
+    assert sink_url()=='http://127.0.0.1:8088',sink_url()
+
+    # (e) [P2-A5] notBefore in the future (clock skew / not-yet-valid cert) fails closed in Bash too
+    future_dir=tmp/'mtls-future'; future_dir.mkdir()
+    fut_key=future_dir/'client.key'; fut_crt=future_dir/'client.crt'
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(fut_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','req','-x509','-new','-key',str(fut_key),'-subj','/CN=future-edge',
+                    '-not_before','20990101000000Z','-not_after','20990102000000Z','-out',str(fut_crt)],check=True,capture_output=True)
+    reset()
+    p=run('preflight','--transport','native','--mtls-dir',str(future_dir),'--vector-host','127.0.0.1','--vector-port','6000',extra=spool,ok=False)
+    assert 'not yet valid' in p.stderr,p.stderr
+
 print(f'PASS: {count} offline CLI checks ({BASH})')

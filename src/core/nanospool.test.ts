@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createSecureServer } from "node:http2";
 import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { resolveAndProbeIngestHealth } from "../preflight.js";
+import { writeArtifacts } from "./artifacts.js";
 import {
   compareSemver,
   hecEndpoints,
@@ -23,7 +25,7 @@ import {
   probeTcpPort,
   probeVectorGrpcHealth,
 } from "./tlsProbe.js";
-import { mtlsArtifacts, resolveMtls } from "./uplink.js";
+import { MTLS_SECRET_FILES, mtlsArtifacts, resolveMtls, validateClientCertPair } from "./uplink.js";
 import { vectorSink } from "./vector.js";
 
 function generateTestPki(dir: string): {
@@ -286,9 +288,290 @@ test("probeNativeTls & probeVectorGrpcHealth validate mandatory mTLS and SERVING
       },
     );
     assert.equal(wrongClient.status, "client-cert-required");
+
+    // [P0-A4] Authenticated mTLS probe MUST NEVER use rejectUnauthorized: false:
+    // omitting `ca` against a private-CA server verifies against system CAs and fails closed!
+    const noCaGrpc = await probeVectorGrpcHealth(
+      { host: "127.0.0.1", port },
+      {
+        cert: readFileSync(pki.clientCrt, "utf8"),
+        key: readFileSync(pki.clientKey, "utf8"),
+      },
+    );
+    assert.equal(noCaGrpc.status, "server-ca-mismatch");
+
+    const forcedFalseGrpc = await probeVectorGrpcHealth(
+      { host: "127.0.0.1", port },
+      {
+        cert: readFileSync(pki.clientCrt, "utf8"),
+        key: readFileSync(pki.clientKey, "utf8"),
+        verifyServer: false,
+      },
+    );
+    assert.equal(forcedFalseGrpc.status, "server-ca-mismatch");
+
+    const noCaTls = await probeNativeTls(
+      { host: "127.0.0.1", port },
+      {
+        cert: readFileSync(pki.clientCrt, "utf8"),
+        key: readFileSync(pki.clientKey, "utf8"),
+      },
+    );
+    assert.equal(noCaTls.status, "server-ca-mismatch");
+
+    const forcedFalseTls = await probeNativeTls(
+      { host: "127.0.0.1", port },
+      {
+        cert: readFileSync(pki.clientCrt, "utf8"),
+        key: readFileSync(pki.clientKey, "utf8"),
+        verifyServer: false,
+      },
+    );
+    assert.equal(forcedFalseTls.status, "server-ca-mismatch");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("[P1-A6] resolveMtls server CA priority: never lets client-CA ca.crt shadow serverCaPem or leak into tls/ca.crt", () => {
+  const work = mkdtempSync(join(tmpdir(), "connect-ca-prio-"));
+  try {
+    const pki = generateTestPki(work);
+    const serverCaPem = readFileSync(pki.serverCaCrt, "utf8");
+    const clientCaPem = readFileSync(pki.clientCaCrt, "utf8");
+
+    // 1. Client-CA ca.crt (CN=nano-vector-client-ca:edge-1) + live serverCaPem -> picks serverCaPem
+    const clientCaWithApi = join(work, "client-ca-with-api");
+    mkdirSync(clientCaWithApi);
+    writeFileSync(join(clientCaWithApi, "ca.crt"), clientCaPem);
+    writeFileSync(join(clientCaWithApi, "client.crt"), readFileSync(pki.clientCrt));
+    writeFileSync(join(clientCaWithApi, "client.key"), readFileSync(pki.clientKey));
+
+    const resWithApi = resolveMtls(clientCaWithApi, "127.0.0.1", serverCaPem);
+    assert.ok(resWithApi);
+    assert.equal(resWithApi.config.caFile, "/etc/vector/tls/ca.crt");
+    assert.equal(resWithApi.source.ca, undefined);
+    assert.equal(resWithApi.source.caPem, serverCaPem);
+    const artWithApi = mtlsArtifacts({
+      transport: "native",
+      target: { host: "127.0.0.1", port: 6000 },
+      ingestUrl: "",
+      tls: { enabled: true, mtls: resWithApi.config },
+      mtlsSource: resWithApi.source,
+    });
+    assert.equal(artWithApi["tls/ca.crt"], serverCaPem);
+    assert.notEqual(artWithApi["tls/ca.crt"], clientCaPem);
+
+    // 2. Client-CA ca.crt WITHOUT serverCaPem -> caFile undefined, never writes client-CA as tls/ca.crt
+    const resNoApi = resolveMtls(clientCaWithApi, "127.0.0.1");
+    assert.ok(resNoApi);
+    assert.equal(resNoApi.config.caFile, undefined);
+    assert.equal(resNoApi.source.ca, undefined);
+    assert.equal(resNoApi.source.caPem, undefined);
+    const artNoApi = mtlsArtifacts({
+      transport: "native",
+      target: { host: "127.0.0.1", port: 6000 },
+      ingestUrl: "",
+      tls: { enabled: true, mtls: resNoApi.config },
+      mtlsSource: resNoApi.source,
+    });
+    assert.equal(artNoApi["tls/ca.crt"], undefined);
+
+    // 3. Priority: server-ca.crt > non-client-CA ca.crt > live serverCaPem
+    const nonClientCaDir = join(work, "non-client-ca");
+    mkdirSync(nonClientCaDir);
+    writeFileSync(join(nonClientCaDir, "ca.crt"), serverCaPem);
+    writeFileSync(join(nonClientCaDir, "client.crt"), readFileSync(pki.clientCrt));
+    writeFileSync(join(nonClientCaDir, "client.key"), readFileSync(pki.clientKey));
+    const resNonClientCa = resolveMtls(nonClientCaDir, "127.0.0.1", clientCaPem);
+    assert.ok(resNonClientCa);
+    assert.equal(resNonClientCa.source.ca, join(nonClientCaDir, "ca.crt"));
+    assert.equal(resNonClientCa.source.caPem, undefined);
+
+    // 4. Legacy SaaS bundle (CN=vector-client@org.nano.rs + client-CA ca.crt, no serverCaPem)
+    //    -> caFile undefined, uses system CA, never writes client-CA as tls/ca.crt.
+    const run = (args: string[]) => execFileSync("openssl", args, { stdio: "pipe" });
+    const legacyDir = join(work, "legacy-saas");
+    mkdirSync(legacyDir);
+    const legCaKey = join(work, "leg-ca.key");
+    const legCaCrt = join(legacyDir, "ca.crt");
+    const legCliKey = join(legacyDir, "client.key");
+    const legCliCsr = join(work, "leg-cli.csr");
+    const legCliCrt = join(legacyDir, "client.crt");
+    run(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", legCaKey]);
+    run(["req", "-x509", "-new", "-key", legCaKey, "-days", "2", "-subj", "/O=nano/CN=nano-saas-client-ca", "-out", legCaCrt]);
+    run(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", legCliKey]);
+    run(["req", "-new", "-key", legCliKey, "-subj", "/CN=vector-client@org.nano.rs", "-out", legCliCsr]);
+    run(["x509", "-req", "-in", legCliCsr, "-CA", legCaCrt, "-CAkey", legCaKey, "-CAcreateserial", "-CAserial", join(work, "leg.srl"), "-days", "2", "-out", legCliCrt]);
+
+    const resLegacy = resolveMtls(legacyDir, "org.nano.rs");
+    assert.ok(resLegacy);
+    assert.equal(resLegacy.config.caFile, undefined);
+    assert.equal(resLegacy.source.ca, undefined);
+    assert.equal(resLegacy.source.caPem, undefined);
+    const artLegacy = mtlsArtifacts({
+      transport: "native",
+      target: { host: "org.nano.rs", port: 6000 },
+      ingestUrl: "",
+      tls: { enabled: true, mtls: resLegacy.config },
+      mtlsSource: resLegacy.source,
+    });
+    assert.equal(artLegacy["tls/ca.crt"], undefined);
+    assert.throws(() => resolveMtls(legacyDir, "wrong.nano.rs"), /belongs to a different deployment/);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("[P2-A5] writeArtifacts sets tls/ to 0700 and validateClientCertPair rejects notBefore in the future", () => {
+  const work = mkdtempSync(join(tmpdir(), "connect-hygiene-"));
+  try {
+    const outDir = join(work, "out");
+    const tlsDir = join(outDir, "tls");
+    // Pre-create with loose mode to ensure writeArtifacts tightens existing directories too.
+    mkdirSync(tlsDir, { recursive: true, mode: 0o755 });
+    chmodSync(tlsDir, 0o755);
+
+    writeArtifacts(
+      outDir,
+      {
+        "vector.toml": "# test\n",
+        "tls/client.crt": "cert",
+        "tls/client.key": "secret-key",
+      },
+      { secretFiles: MTLS_SECRET_FILES },
+    );
+    assert.equal(statSync(tlsDir).mode & 0o777, 0o700);
+    assert.equal(statSync(join(tlsDir, "client.key")).mode & 0o777, 0o600);
+
+    // Future notBefore certificate (clock skew / not-yet-valid) must fail closed
+    const run = (args: string[]) => execFileSync("openssl", args, { stdio: "pipe" });
+    const futureKey = join(work, "future.key");
+    const futureCrt = join(work, "future.crt");
+    run(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", futureKey]);
+    run([
+      "req", "-x509", "-new", "-key", futureKey,
+      "-subj", "/CN=future-sender",
+      "-not_before", "20990101000000Z",
+      "-not_after", "20990102000000Z",
+      "-out", futureCrt,
+    ]);
+    assert.throws(
+      () => validateClientCertPair(readFileSync(futureCrt, "utf8"), readFileSync(futureKey, "utf8"), "future.crt"),
+      /not valid until/i,
+    );
+
+    // Expired certificate must also fail closed
+    const expiredKey = join(work, "expired.key");
+    const expiredCrt = join(work, "expired.crt");
+    run(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", expiredKey]);
+    run([
+      "req", "-x509", "-new", "-key", expiredKey,
+      "-subj", "/CN=expired-sender",
+      "-not_before", "20200101000000Z",
+      "-not_after", "20200102000000Z",
+      "-out", expiredCrt,
+    ]);
+    assert.throws(
+      () => validateClientCertPair(readFileSync(expiredCrt, "utf8"), readFileSync(expiredKey, "utf8"), "expired.crt"),
+      /expired/i,
+    );
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("[P0-A5] resolveAndProbeIngestHealth falls back to nano/spool :18080/readyz when ingest-endpoint advertises :8088", async () => {
+  // Mock API server (e.g. :3000): /readyz is 404, /health returns plain {"status":"ok"} (not nano/spool JSON)
+  const appServer = createHttpServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  // Mock nano/spool direct ingest server (standing in for :18080)
+  const spoolServer = createHttpServer((req, res) => {
+    if (req.url === "/readyz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ready", ready: true, ingestion_paused: false, disk_backpressured: false, parsers_loaded: 69 }));
+      return;
+    }
+    if (req.url === "/services/collector/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 17, text: "HEC is healthy" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => appServer.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => spoolServer.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const appPort = (appServer.address() as AddressInfo).port;
+  const spoolPort = (spoolServer.address() as AddressInfo).port;
+  const appOrigin = `http://127.0.0.1:${appPort}`;
+  const spoolOrigin = `http://127.0.0.1:${spoolPort}`;
+
+  try {
+    // 1. nano/spool 2.5.0-rc.1 with base_url == app and hec_port == 8088 -> falls back to spoolPort
+    const res = await resolveAndProbeIngestHealth({
+      appUrl: appOrigin,
+      serverVersion: "2.5.0-rc.1",
+      discoveredEndpoint: {
+        base_url: appOrigin,
+        hec_url: "http://127.0.0.1:8088",
+        configured: false,
+      },
+      spoolFallbackPort: spoolPort,
+    });
+    assert.equal(res.fellBackToSpoolPort, true);
+    assert.equal(res.ingestOrigin, spoolOrigin);
+    assert.equal(res.hecOrigin, spoolOrigin);
+    assert.equal(res.health.isNanoSpool, true);
+    assert.equal(res.health.ready, true);
+    assert.equal(res.health.hecHealthy, true);
+
+    // 2. ClickHouse 2.0.38 with base_url == app and hec_port == 8088 -> NEVER falls back (full compat)
+    const chRes = await resolveAndProbeIngestHealth({
+      appUrl: appOrigin,
+      serverVersion: "2.0.38",
+      discoveredEndpoint: {
+        base_url: appOrigin,
+        hec_url: "http://127.0.0.1:8088",
+        configured: false,
+      },
+      spoolFallbackPort: spoolPort,
+    });
+    assert.equal(chRes.fellBackToSpoolPort, false);
+    assert.equal(chRes.ingestOrigin, appOrigin);
+    assert.equal(chRes.hecOrigin, "http://127.0.0.1:8088");
+
+    // 3. When base_url/readyz ALREADY returns nano/spool JSON (edge proxy), do NOT fall back
+    const edgeRes = await resolveAndProbeIngestHealth({
+      appUrl: spoolOrigin,
+      serverVersion: "2.5.0-rc.1",
+      discoveredEndpoint: {
+        base_url: spoolOrigin,
+        hec_url: "http://127.0.0.1:8088",
+        configured: false,
+      },
+      spoolFallbackPort: appPort,
+    });
+    assert.equal(edgeRes.fellBackToSpoolPort, false);
+    assert.equal(edgeRes.ingestOrigin, spoolOrigin);
+    assert.equal(edgeRes.health.isNanoSpool, true);
+  } finally {
+    await Promise.all([
+      new Promise<void>((r) => appServer.close(() => r())),
+      new Promise<void>((r) => spoolServer.close(() => r())),
+    ]);
   }
 });
 

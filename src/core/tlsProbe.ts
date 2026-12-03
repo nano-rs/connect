@@ -21,7 +21,11 @@ export interface NativeTlsProbeOptions {
   key?: string;
   /** Optional server CA PEM (for nano/spool private PKI on :6000). */
   ca?: string;
-  /** When true (default when `ca` is supplied), verify the server certificate chain. */
+  /**
+   * Verify the server certificate chain (`rejectUnauthorized`).
+   * Always enforced (`true`) whenever client `cert`/`key` are provided (using `ca` if given,
+   * otherwise the system CA bundle); defaults to `Boolean(ca)` for anonymous probes.
+   */
   verifyServer?: boolean;
   /** Probe timeout in ms (defaults to 5000). */
   timeoutMs?: number;
@@ -48,11 +52,16 @@ function classifyTlsError(
   if (
     verifyServer &&
     (code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+      code === "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" ||
+      code === "UNABLE_TO_GET_ISSUER_CERT" ||
       code === "SELF_SIGNED_CERT_IN_CHAIN" ||
       code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
       code === "CERT_HAS_EXPIRED" ||
+      code === "CERT_NOT_YET_VALID" ||
       code === "ERR_TLS_CERT_ALTNAME_INVALID" ||
-      /unable to verify|self[- ]signed|hostname\/ip does not match|certificate verify failed/i.test(raw))
+      /unable to verify|unable to get local issuer|self[- ]signed|hostname\/ip does not match|certificate verify failed|not yet valid/i.test(
+        raw,
+      ))
   ) {
     return { kind: "server-ca-mismatch", detail };
   }
@@ -79,7 +88,8 @@ export function probeNativeTls(
   clientCert?: NativeTlsProbeOptions,
 ): Promise<NativeTlsProbeResult> {
   const timeoutMs = clientCert?.timeoutMs ?? PROBE_TIMEOUT_MS;
-  const verifyServer = clientCert?.verifyServer ?? Boolean(clientCert?.ca);
+  const hasClientAuth = Boolean(clientCert?.cert || clientCert?.key);
+  const verifyServer = hasClientAuth ? true : (clientCert?.verifyServer ?? Boolean(clientCert?.ca));
 
   return new Promise((resolve) => {
     let settled = false;
@@ -188,7 +198,8 @@ export function probeVectorGrpcHealth(
   opts: NativeTlsProbeOptions,
 ): Promise<VectorGrpcHealthResult> {
   const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
-  const verifyServer = opts.verifyServer ?? Boolean(opts.ca);
+  const hasClientAuth = Boolean(opts.cert || opts.key);
+  const verifyServer = hasClientAuth ? true : (opts.verifyServer ?? Boolean(opts.ca));
   const hostForUrl = target.host.includes(":") && !target.host.startsWith("[")
     ? `[${target.host}]`
     : target.host;

@@ -11,11 +11,27 @@ headers=pathlib.Path(arg('--header')[1:]).read_text()
 raw_body=pathlib.Path(arg('--data-binary')[1:]).read_bytes()
 # Handle Vector Native v2 gRPC HealthCheck over mTLS (binary frame, not JSON)
 if url.endswith('/vector.Vector/HealthCheck'):
+    cacert_path = arg('--cacert') if has('--cacert') else None
+    cacert_pem = pathlib.Path(cacert_path).read_text() if cacert_path and pathlib.Path(cacert_path).exists() else None
+    is_mtls = has('--cert') and has('--key')
     s['calls'].append([method, 'vector.Vector/HealthCheck'])
+    s.setdefault('grpc_calls', []).append({
+        'mode': 'mtls' if is_mtls else 'anon',
+        'insecure': has('--insecure'),
+        'cacert': cacert_path,
+        'cacert_pem': cacert_pem,
+    })
     f.write_text(json.dumps(s))
-    if not (has('--cert') and has('--key')) or os.getenv('MOCK_MTLS_REJECT'):
+    # [P0-A4] Hard fail if --insecure is EVER passed with client certs
+    if (has('--cert') or has('--key')) and has('--insecure'):
+        sys.stderr.write('ERROR: --insecure must never be passed on authenticated mTLS probe\n')
+        sys.exit(99)
+    if not is_mtls or os.getenv('MOCK_MTLS_REJECT'):
         sys.stderr.write('curl: (56) SSL alert certificate required\n')
         sys.exit(56)
+    if os.getenv('MOCK_MTLS_REQUIRE_CACERT') == '1' and not has('--cacert'):
+        sys.stderr.write('curl: (60) SSL certificate problem: unable to get local issuer certificate\n')
+        sys.exit(60)
     if os.getenv('MOCK_MTLS_CA_ERR'):
         sys.stderr.write('curl: (60) SSL certificate problem: unable to verify\n')
         sys.exit(60)
@@ -39,10 +55,11 @@ elif path=='log-sources/ingest-endpoint':
     host=base.split('://',1)[1].split(':')[0]
     scheme=base.split('://',1)[0]
     hec_url=os.getenv('MOCK_HEC_URL') or (base if is_spool else 'https://'+host+':18088')
+    configured = False if os.getenv('MOCK_CONFIGURED_FALSE') == '1' else bool(os.getenv('MOCK_INGEST_BASE') or is_spool)
     result={'base_url':base,'hostname':host,'scheme':scheme,'nano_https_url':base+'/ingest','otlp_logs_url':base+'/otlp/v1/logs',
             'otlp_traces_url':base+'/otlp/v1/traces','otlp_metrics_url':base+'/otlp/v1/metrics','hec_url':hec_url,
             'hec_event_url':hec_url+'/services/collector/event','hec_health_url':hec_url+'/services/collector/health',
-            'configured':bool(os.getenv('MOCK_INGEST_BASE') or is_spool),'token_delivery':os.getenv('MOCK_DELIVERY','http' if is_spool else 'shared_volume')}
+            'configured':configured,'token_delivery':os.getenv('MOCK_DELIVERY','http' if is_spool else 'shared_volume')}
 elif path=='vector-native/status':
     if is_spool or os.getenv('MOCK_VECTOR_NATIVE')=='1':
         result={'enabled':os.getenv('MOCK_VN_ENABLED','true')=='true','listen_addr':os.getenv('MOCK_VN_LISTEN','127.0.0.1:6000'),
@@ -50,7 +67,7 @@ elif path=='vector-native/status':
                 'client_ca_count':1,'ui_client_ca_count':0,'ingest_nodes_total':1,'ingest_nodes_enabled':1,'ingest_nodes_reachable':1,'nodes':[]}
     else: status=404
 elif url.endswith('/readyz'):
-    if is_spool:
+    if is_spool and (os.getenv('MOCK_READYZ_ONLY_18080') != '1' or ':18080/readyz' in url):
         ready=os.getenv('MOCK_READYZ_FAIL')!='1'
         status=200 if ready else 503
         result={'status':'ready' if ready else 'not_ready','ready':ready,'ingestion_paused':False,'disk_backpressured':not ready,'parsers_loaded':69}

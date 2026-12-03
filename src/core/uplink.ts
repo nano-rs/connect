@@ -73,9 +73,16 @@ function certCommonName(x509: X509Certificate): string | undefined {
   return /CN=([^\n,]+)/.exec(x509.subject)?.[1]?.trim();
 }
 
+/** True when a CA certificate is a nano/spool per-sender client CA, not a server CA. */
+function isClientCaCert(x509: X509Certificate): boolean {
+  const cn = certCommonName(x509) ?? "";
+  return cn.startsWith("nano-vector-client-ca:") || x509.subject.includes("nano-vector-client-ca:");
+}
+
 /**
- * Validate client certificate and private key PEM contents: parseable, not expired, and public
- * keys match so mismatched pairs fail at onboarding time instead of buffering forever.
+ * Validate client certificate and private key PEM contents: parseable, currently within validity
+ * window (`notBefore <= now < notAfter`), and public keys match so mismatched pairs fail at
+ * onboarding time instead of buffering forever.
  */
 export function validateClientCertPair(crtPem: string, keyPem: string, label = "client.crt"): X509Certificate {
   let cert: X509Certificate;
@@ -86,8 +93,15 @@ export function validateClientCertPair(crtPem: string, keyPem: string, label = "
       `Invalid client certificate ${label}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  const now = Date.now();
+  const notBefore = Date.parse(cert.validFrom);
+  if (Number.isFinite(notBefore) && notBefore > now) {
+    throw new NanoApiError(
+      `Client certificate ${label} is not valid until ${cert.validFrom} (check host clock skew).`,
+    );
+  }
   const notAfter = Date.parse(cert.validTo);
-  if (Number.isFinite(notAfter) && notAfter <= Date.now()) {
+  if (Number.isFinite(notAfter) && notAfter <= now) {
     throw new NanoApiError(
       `Client certificate ${label} expired on ${cert.validTo}. Renew or mint a new certificate before deploying.`,
     );
@@ -153,18 +167,15 @@ export function resolveMtls(
   }
   const serverCaPath = join(dir, BUNDLE_FILES.serverCa);
   const caPath = join(dir, BUNDLE_FILES.ca);
-  const resolvedCa = existsSync(serverCaPath)
-    ? serverCaPath
-    : existsSync(caPath)
-      ? caPath
-      : undefined;
+  const hasServerCaFile = existsSync(serverCaPath);
+  const hasCaFile = existsSync(caPath);
   const pair = findClientPair(dir);
 
   const hint =
     `Mint or download a Vector mTLS bundle from Settings → Vector mTLS (or POST /api/vector-native/certs), ` +
     `then place ${BUNDLE_FILES.crt}, ${BUNDLE_FILES.key}, and ${BUNDLE_FILES.ca} (or ${BUNDLE_FILES.serverCa}) in "${dir}".`;
 
-  const hasAny = Boolean(resolvedCa || pair.crt || pair.key);
+  const hasAny = Boolean(hasServerCaFile || hasCaFile || pair.crt || pair.key);
   if (!hasAny) {
     if (explicitDir) throw new NanoApiError(`No mTLS bundle in "${dir}". ${hint}`);
     return undefined;
@@ -173,7 +184,7 @@ export function resolveMtls(
     const missing: string[] = [];
     if (!pair.crt) missing.push(BUNDLE_FILES.crt);
     if (!pair.key) missing.push(BUNDLE_FILES.key);
-    if (!resolvedCa && !serverCaPem) missing.push(BUNDLE_FILES.ca);
+    if (!hasServerCaFile && !hasCaFile && !serverCaPem) missing.push(BUNDLE_FILES.ca);
     throw new NanoApiError(`Incomplete mTLS bundle in "${dir}" — missing ${missing.join(", ")}. ${hint}`);
   }
 
@@ -193,32 +204,56 @@ export function resolveMtls(
     );
   }
 
-  // Decide whether to emit `ca_file` on the Vector sink:
-  //   • `server-ca.crt` or API-fetched `serverCaPem`: explicitly the server CA → always set `ca_file`.
-  //   • `ca.crt` on a non-legacy (nano/spool) bundle, unless it is a per-sender client CA anchor
-  //     (`CN=nano-vector-client-ca:*`) → set `ca_file`.
-  //   • Legacy SaaS bundle (`CN=…@<host>`): server uses public Let's Encrypt, `ca.crt` is client CA
-  //     → keep `ca_file` unset for backwards compatibility.
-  let useCaFile = false;
-  if (existsSync(serverCaPath) || serverCaPem) {
-    useCaFile = true;
-  } else if (resolvedCa && !isLegacyTenantCert) {
+  // Resolve server CA in strict priority:
+  //   1. `server-ca.crt` (explicit server CA)
+  //   2. Non-client-CA `ca.crt` (skip if subject matches `nano-vector-client-ca:` or legacy SaaS
+  //      tenant bundle where the server presents a public Let's Encrypt cert)
+  //   3. Live API `serverCaPem` (from `GET /api/vector-native/status`)
+  //   4. None (verify against system CA bundle; `caFile` omitted and no `tls/ca.crt` written)
+  // Never let a client-CA `ca.crt` shadow `serverCaPem` or be emitted as `tls/ca.crt`.
+  let serverCaFile: string | undefined;
+  let serverCaPemResolved: string | undefined;
+
+  if (hasServerCaFile) {
     try {
-      const caCert = new X509Certificate(readFileSync(resolvedCa, "utf8"));
-      const caCn = certCommonName(caCert) ?? "";
-      useCaFile = !caCn.startsWith("nano-vector-client-ca:");
+      new X509Certificate(readFileSync(serverCaPath, "utf8"));
     } catch (err) {
       throw new NanoApiError(
-        `Invalid CA certificate ${basename(resolvedCa)}: ${err instanceof Error ? err.message : String(err)}`,
+        `Invalid CA certificate ${BUNDLE_FILES.serverCa}: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+    serverCaFile = serverCaPath;
+  } else if (hasCaFile) {
+    let caCert: X509Certificate;
+    try {
+      caCert = new X509Certificate(readFileSync(caPath, "utf8"));
+    } catch (err) {
+      throw new NanoApiError(
+        `Invalid CA certificate ${BUNDLE_FILES.ca}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!isClientCaCert(caCert) && !isLegacyTenantCert) {
+      serverCaFile = caPath;
     }
   }
 
+  if (!serverCaFile && serverCaPem) {
+    try {
+      new X509Certificate(serverCaPem);
+    } catch (err) {
+      throw new NanoApiError(
+        `Invalid server CA certificate from API: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    serverCaPemResolved = serverCaPem;
+  }
+
+  const useCaFile = Boolean(serverCaFile || serverCaPemResolved);
   return {
     dir,
     source: {
-      ...(resolvedCa ? { ca: resolvedCa } : {}),
-      ...(!resolvedCa && serverCaPem ? { caPem: serverCaPem } : {}),
+      ...(serverCaFile ? { ca: serverCaFile } : {}),
+      ...(serverCaPemResolved ? { caPem: serverCaPemResolved } : {}),
       crt: pair.crt,
       key: pair.key,
     },
@@ -302,9 +337,11 @@ export function composeUplinkLines(uplink: NanoUplink): { env: string; volumes: 
 /** The bundle files to write into the artifact dir, keyed by their path within it. */
 export function mtlsArtifacts(uplink: NanoUplink): Record<string, string> {
   if (!uplink.mtlsSource) return {};
-  const caContent = uplink.mtlsSource.ca
-    ? readFileSync(uplink.mtlsSource.ca, "utf8")
-    : uplink.mtlsSource.caPem;
+  const caContent = uplink.tls.mtls?.caFile
+    ? uplink.mtlsSource.ca
+      ? readFileSync(uplink.mtlsSource.ca, "utf8")
+      : uplink.mtlsSource.caPem
+    : undefined;
   return {
     ...(caContent ? { "tls/ca.crt": caContent } : {}),
     "tls/client.crt": readFileSync(uplink.mtlsSource.crt, "utf8"),
