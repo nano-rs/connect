@@ -76,9 +76,9 @@ export interface RecentCount {
   count: number;
   capped: boolean;
   /**
-   * How many sampled rows a real parser normalized, vs. fell through to the generic lane, vs.
-   * reached a parser that then failed on them. Arriving, being PARSED, and being NORMALIZED are
-   * three different things and each needs a different fix.
+   * How many sampled rows a real parser normalized, vs. fell through to the generic/quarantine
+   * lane, vs. reached a parser that then failed on them. Arriving, being PARSED, and being
+   * NORMALIZED are three different things and each needs a different fix.
    */
   parsed: number;
   generic: number;
@@ -86,6 +86,8 @@ export interface RecentCount {
   parseFailed: number;
   /** An example failure message, to save a round-trip into the platform. */
   parseError?: string;
+  /** Observed OCSF schema version from `metadata.version` (e.g. `"1.10.0"` on `nano/spool`). */
+  ocsfVersion?: string;
 }
 
 type RowState = "generic" | "failed" | "parsed" | "unknown";
@@ -133,38 +135,49 @@ function nonEmptyString(v: unknown): string | undefined {
  * Which lane handled a row.
  *
  * - Failed: an OCSF parser that ran but couldn't read the event reports it in
- *   `unmapped.parse_error` (or, when it only recognized the input as foreign, marks the minimal
- *   record with `unmapped.parse_fallback`). A failure the pipeline caught before the OCSF lane
- *   goes through the generic lane, which keeps the original record under `unmapped`, so its
- *   error is `unmapped.metadata.parse_error`. Either way the collector is delivering a format the
- *   parser doesn't expect, which no amount of re-deploying will fix. Checked before "generic"
- *   because such a row carries the generic marker too.
- * - Generic: only the catch-all lane stamps `parser_type = "generic"`. On OCSF data the lane
- *   rebuilds `metadata` (just `log_source`) and keeps the original record, marker included, under
- *   `unmapped`, so the marker is `unmapped.metadata.parser_type`.
+ *   `unmapped.parse_error` (or, on `nano/spool` / `nano/etch`, `unmapped._vrl_error` for VRL and
+ *   pipeline failures, or `unmapped.parse_fallback` when only a minimal record was kept). A failure
+ *   caught before the ClickHouse OCSF lane goes through the generic lane, which keeps the original
+ *   record under `unmapped`, so its error is `unmapped.metadata.parse_error`. Checked before
+ *   "generic" because such a row may carry a generic or quarantine marker too.
+ * - Generic / Quarantined: on ClickHouse, the catch-all lane stamps `parser_type = "generic"`
+ *   under `unmapped.metadata.parser_type` or `metadata.parser_type`. On `nano/spool`, unmatched
+ *   events are quarantined with `class_uid = 0` and a structural fingerprint at
+ *   `unmapped._fingerprint`.
  * - Parsed: the row carries a real OCSF class (`class_uid` other than 0).
- * - Unknown: anything else. `class_uid` 0 (Base Event) is a correct parse for some sources
- *   (journald, unmapped Windows event IDs), so it is not reported as a failure either.
+ * - Unknown: anything else. `class_uid` 0 (Base Event) with no error or quarantine marker is a
+ *   valid parse for some sources, so it is not reported as a failure either.
  */
-export function classifyRow(row: Record<string, unknown>): { state: RowState; error?: string } {
+export function classifyRow(row: Record<string, unknown>): {
+  state: RowState;
+  error?: string;
+  ocsfVersion?: string;
+} {
+  const ocsfVersion = nonEmptyString(rowField(row, "metadata.version"));
+  const ver = ocsfVersion ? { ocsfVersion } : {};
   const err =
     nonEmptyString(rowField(row, "unmapped.parse_error")) ??
+    nonEmptyString(rowField(row, "unmapped._vrl_error")) ??
     nonEmptyString(rowField(row, "unmapped.metadata.parse_error")) ??
     nonEmptyString(rowField(row, "metadata.parse_error"));
-  if (err) return { state: "failed", error: err };
+  if (err) return { state: "failed", error: err, ...ver };
   const fallback = rowField(row, "unmapped.parse_fallback");
   if (fallback !== undefined && fallback !== null && fallback !== false && fallback !== "") {
     return {
       state: "failed",
       error: "the parser didn't recognize the input and kept only a minimal record",
+      ...ver,
     };
   }
   if (firstField(row, ["unmapped.metadata.parser_type", "metadata.parser_type"]) === "generic") {
-    return { state: "generic" };
+    return { state: "generic", ...ver };
   }
   const cls = Number(rowField(row, "class_uid"));
-  if (Number.isFinite(cls) && cls !== 0) return { state: "parsed" };
-  return { state: "unknown" };
+  if (Number.isFinite(cls) && cls !== 0) return { state: "parsed", ...ver };
+  if (nonEmptyString(rowField(row, "unmapped._fingerprint"))) {
+    return { state: "generic", ...ver };
+  }
+  return { state: "unknown", ...ver };
 }
 
 const COUNT_SAMPLE_LIMIT = 100;
@@ -188,15 +201,17 @@ export async function countRecent(
   let generic = 0;
   let parseFailed = 0;
   let parseError: string | undefined;
+  let ocsfVersion: string | undefined;
   for (const row of res.results) {
-    const { state, error } = classifyRow(row);
+    const { state, error, ocsfVersion: ver } = classifyRow(row);
+    if (ver && !ocsfVersion) ocsfVersion = ver;
     if (state === "generic") generic++;
     else if (state === "failed") {
       parseFailed++;
       parseError ??= error;
     } else if (state === "parsed") parsed++;
   }
-  return { count, capped: count >= COUNT_SAMPLE_LIMIT, parsed, generic, parseFailed, parseError };
+  return { count, capped: count >= COUNT_SAMPLE_LIMIT, parsed, generic, parseFailed, parseError, ocsfVersion };
 }
 
 function sleep(ms: number): Promise<void> {

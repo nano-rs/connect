@@ -1,15 +1,19 @@
-import { apiBase } from "./endpoints.js";
+import { apiBase, originOfUrl } from "./endpoints.js";
 import {
   type ApiKeyCreated,
   type AuthResponse,
+  type CapabilitiesResponse,
   type DeploymentResult,
+  type IngestEndpointResponse,
   type LogSource,
   NanoApiError,
   type ParserRepository,
   type RepoSyncStatus,
   type RepositoryParser,
   type SearchResponse,
+  type ServiceHealthResponse,
   type SetupStatus,
+  type VectorNativeStatusResponse,
 } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -78,6 +82,53 @@ export class NanoClient {
   /** Liveness + setup probe. Works on both the nginx-fronted and split-port layouts. */
   async setupStatus(): Promise<SetupStatus> {
     return request<SetupStatus>(`${apiBase(this.baseUrl)}/setup/status`, {
+      timeoutMs: 8_000,
+    });
+  }
+
+  /** Build edition, semver (e.g. `2.5.0-rc.1`), and capability flags. Public endpoint. */
+  async capabilities(): Promise<CapabilitiesResponse> {
+    return request<CapabilitiesResponse>(`${apiBase(this.baseUrl)}/capabilities`, {
+      timeoutMs: 8_000,
+    });
+  }
+
+  /** Control-plane health probe (tries `/health` then `/api/health`). */
+  async apiHealth(): Promise<ServiceHealthResponse> {
+    try {
+      return await request<ServiceHealthResponse>(`${this.baseUrl}/health`, {
+        timeoutMs: 8_000,
+      });
+    } catch {
+      return request<ServiceHealthResponse>(`${apiBase(this.baseUrl)}/health`, {
+        timeoutMs: 8_000,
+      });
+    }
+  }
+
+  /** Search service health probe (returns `nano_ocsf` segment/row stats on nano/spool). */
+  async searchHealth(): Promise<ServiceHealthResponse> {
+    const searchOrigin = originOfUrl(this.searchUrl);
+    return request<ServiceHealthResponse>(`${searchOrigin}/health`, {
+      timeoutMs: 8_000,
+    });
+  }
+
+  /** Discover HTTP, HEC, and OTLP ingest endpoints from the control plane (`log_sources:view`). */
+  async ingestEndpoint(): Promise<IngestEndpointResponse> {
+    return request<IngestEndpointResponse>(`${apiBase(this.baseUrl)}/log-sources/ingest-endpoint`, {
+      headers: this.authHeaders(),
+      timeoutMs: 8_000,
+    });
+  }
+
+  /**
+   * Live Vector Native v2 mTLS (`:6000`) listener status and server CA metadata on nano/spool
+   * (zero external Vector sidecar required). Requires `log_sources:view`.
+   */
+  async vectorNativeStatus(): Promise<VectorNativeStatusResponse> {
+    return request<VectorNativeStatusResponse>(`${apiBase(this.baseUrl)}/vector-native/status`, {
+      headers: this.authHeaders(),
       timeoutMs: 8_000,
     });
   }

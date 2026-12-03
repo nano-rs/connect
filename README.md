@@ -5,10 +5,14 @@ collectors (syslog listeners, Linux journald/file agents, Windows Event Log and
 Sysmon agents, an aggregator), issues one ingest token per source, and proves
 that events land and are searchable under the right source.
 
-It works the same way on every nano deployment: open core, enterprise
-self-hosted (sovereign), BYOC and Civo. They all expose the same Log Sources,
-ingest-token, parser-registry and search APIs. The only difference the client
-cares about is **where events are sent** (see [Ingest destinations](#ingest-destinations)).
+It works across both **`nano/spool`** (`v2.5.0-rc.1+`, zero external Vector
+sidecar or ClickHouse required on the server side) and ClickHouse-backed nano
+deployments (open core, enterprise self-hosted / sovereign, BYOC and Civo). All
+deployments expose the same Log Sources, ingest-token, parser-registry and
+search APIs; `connect.sh` automatically adapts to `nano/spool`'s native front
+doors (`:18080` direct HTTP/HEC/OTLP ingest + `/health`/`/readyz`, `:6000`
+built-in Vector Native v2 mTLS gRPC listener, `:514`/`:15514` native Syslog)
+while preserving full backwards compatibility with ClickHouse deployments.
 
 It needs Bash 3.2+, curl and standard Unix tools. jq is optional; Node and npm
 are not used.
@@ -32,13 +36,17 @@ export NANO_URL=https://nano.example.com      # the nano app
 # Supply an administrator API key through your secret manager as NANO_API_KEY,
 # or set NANO_EMAIL (and NANO_PASSWORD) to sign in and mint a scoped key.
 
-bash connect.sh list-sources                                   # instance sources + parser registry
+bash connect.sh health                                          # API, nano/spool /readyz, HEC, OTLP, Search, :6000 mTLS
+bash connect.sh preflight --transport native --mtls-dir ./tls   # verify :6000 mandatory mTLS + gRPC HealthCheck
+bash connect.sh preflight --transport syslog --syslog-port 15514 # verify nano/spool native Syslog reachability
+bash connect.sh list-sources                                    # instance sources + parser registry
 bash connect.sh add-source --sources cisco_asa,palo_alto:tcp --deploy-parsers --non-interactive
+bash connect.sh add-source --sources cisco_asa --transport native --mtls-dir ./tls --non-interactive
 bash connect.sh add-agent --os linux --files /var/log/app/*.log --file-source myapp --non-interactive
 bash connect.sh add-agent --os windows --non-interactive
 bash connect.sh add-aggregator --sources cisco_asa --non-interactive
-bash connect.sh connect --source cisco_asa --non-interactive   # send a marker, find it in search
-bash connect.sh verify --source cisco_asa --non-interactive    # fresh events under the source
+bash connect.sh connect --source cisco_asa --non-interactive    # send a marker, find it in search
+bash connect.sh verify --source cisco_asa --non-interactive     # fresh OCSF 1.10.0 events under the source
 ```
 
 Generation writes artifacts under `./onboarding/<command>` (`--out-dir` picks
@@ -54,10 +62,12 @@ generated `nano-collector.service` on Linux. The client never runs an installer.
 |---|---|
 | Discover sources and tokens | `GET /api/ingest-tokens` (`sources`: every push-capable Log Source a token can bind to, with its `route_key`) |
 | Issue / bind / rotate / revoke a token | `POST /api/ingest-tokens`, `/{id}/bind`, `/{id}/revoke` |
-| Find the ingest destination | `GET /api/log-sources/ingest-endpoint`, `GET /api/capabilities` (edition) |
+| Find the ingest destination | `GET /api/log-sources/ingest-endpoint`, `GET /api/capabilities` (edition, version) |
+| Check Vector Native mTLS (`:6000`) | `GET /api/vector-native/status`, HTTP/2 gRPC `POST /vector.Vector/HealthCheck` (`SERVING`) |
+| Check `nano/spool` ingest health | `GET /readyz`, `GET /health`, `GET /services/collector/health`, `POST /otlp/v1/{logs,traces,metrics}` |
 | Parser catalog | `GET /api/parser-repositories`, `GET /api/parser-repositories/{id}/parsers` (the instance registry: `nano-rs/parsers`, OCSF on `main`) |
 | Add a missing source | `POST /api/parser-repositories/{id}/parsers/import/{path}` then `POST /api/log-sources/{id}/publish` (only with `--deploy-parsers` or a confirmed prompt) |
-| Verify | `POST /api/search` with `metadata.log_source="<source>"` over the last `--window` minutes |
+| Verify | `POST /api/search` with `metadata.log_source="<source>"` over the last `--window` minutes (OCSF `1.10.0` `class_uid`, `unmapped._vrl_error`, `unmapped._fingerprint`) |
 
 A source in nano is a Log Source. Its `route_key` (the parser's first match
 value, else its name) is the name you pass to `--sources`, and the value events
@@ -106,24 +116,35 @@ bash connect.sh add-source --sources cisco_asa --transport hec --ingest-url http
 
 ## Transports
 
-HEC and HTTP are both first-class. Both authenticate with the source's ingest
-token, carry the original log line unchanged, use a disk buffer, and land the
-same events under the same `metadata.log_source`. HEC is the default, as in 0.4.x.
+`nano/spool` serves **all four ingest front doors natively** — with zero
+external Vector sidecar required on the server side:
 
-| | HEC (`--transport hec`, default) | HTTP (`--transport http`) |
-|---|---|---|
-| Destination | the instance's HEC listener (`hec_url`; port 8088 unless the deployment sets `NANO_INGEST_HEC_PORT`) | `<ingest>/ingest` on the ingest edge |
-| Auth header | `Authorization: Splunk <token>` | `Authorization: Bearer <token>` |
-| Wire | Vector `splunk_hec_logs`, gzip, the log line as the event string | newline-delimited `text/plain` |
-| TLS | whatever the deployment puts in front of the HEC listener (`NANO_INGEST_HEC_SCHEME`); plain HTTP by default on open core | the edge's TLS, same as the app |
+| Transport | Destination (`nano/spool`) | Destination (ClickHouse) | Auth |
+|---|---|---|---|
+| HEC (`--transport hec`, default) | `<ingest>/services/collector/event` (`:18080` direct or edge HTTPS) | `hec_url` (`:8088` / `NANO_INGEST_HEC_PORT`) | `Authorization: Splunk <token>` |
+| HTTP (`--transport http`) | `<ingest>/ingest` (`:18080` direct or edge HTTPS) | `<ingest>/ingest` on the edge | `Authorization: Bearer <token>` |
+| OTLP (`otlp-config`, `--transport otlp`) | `<ingest>/otlp/v1/{logs,traces,metrics}` (`:18080` or edge HTTPS) | `<ingest>/otlp/v1/*` on the edge | `Authorization: Bearer <token>` |
+| Vector Native v2 (`--transport native`) | Built-in gRPC/HTTP2 mTLS front door on `:6000` (`--mtls-dir`) | Legacy Vector `:6000` | Mandatory mTLS per-sender PKI (`client.crt`/`client.key`/`ca.crt`) |
+| Native Syslog (`preflight --transport syslog`) | Built-in RFC 5424/3164 listener (`:514` / local dev `:15514`) | Edge Vector collector | Loopback / `NANO_OCSF_SYSLOG_ALLOW_CIDRS` |
+
+For edge Vector collectors shipping to `nano/spool` over Vector Native v2 mTLS
+(`--transport native --mtls-dir <dir>`), `connect.sh` validates certificate
+expiration and key-pair match, checks `GET /api/vector-native/status` (auto-fetching
+`server_ca_pem` when no local `ca.crt`/`server-ca.crt` is present), verifies
+mandatory mTLS rejection of anonymous clients and live gRPC
+`POST /vector.Vector/HealthCheck` (`SERVING`), and writes a `version = "2"` sink
+with `tls/` (`0700` dir, `0600` key). Running `--transport native` without
+`--mtls-dir` always fails closed.
 
 Choose HTTP when the collector reaches nano over a network you don't trust and
-the HEC listener has no TLS in front of it, or when only the edge is reachable
-(for example through a single ingest load balancer). Otherwise either works.
+a ClickHouse HEC listener has no TLS in front of it, or when only the edge is
+reachable. On `nano/spool`, HTTP, HEC, and OTLP share the same `:18080` (or
+edge HTTPS) front door and enforce per-source tokens dynamically via HTTP push
+(`token_delivery: "http"`).
 
-HEC indexer acknowledgements are requested; the current ClickHouse build answers
-the acknowledgement query with 400, so Vector logs `indexer_ack_failed` and
-acknowledges on the HTTP 200 instead. Delivery is unaffected.
+HEC indexer acknowledgements are requested; when a backend does not serve
+`/services/collector/ack`, Vector acknowledges on the HTTP 200 instead. Delivery
+is unaffected.
 
 The token decides where an event is stored. A sender that claims another
 sourcetype is still stored under the token's source; the claim is kept only as
@@ -138,8 +159,7 @@ a trusted network.
 
 `--target host:9000` on `add-agent` generates an offline agent that forwards to a
 trusted aggregator over the Vector protocol, without API credentials. That hop
-has no token authentication; use it only on a private network. There is no
-direct Vector-native uplink to nano.
+has no token authentication; use it only on a private network.
 
 ## Ingest tokens
 
@@ -190,15 +210,28 @@ client offers only syslog-capable parsers for a syslog listener. Sources that
 are already enabled on the instance are connectable whatever their transport
 (they get an HTTP push listener by default).
 
-## Verifying delivery
+## Verifying delivery & preflight
 
-- `connect --source S` sends one marker event with the source's token and waits
-  until search finds it under `metadata.log_source="S"`. It tests nano's ingest
-  path, not your device-to-collector hop.
+- `health` probes the API (`/api/setup/status`, `/api/capabilities` with
+  `2.5.0-rc.1` prerelease support), `nano/spool` ingest readiness (`/readyz`,
+  `/health`, `/services/collector/health`), OTLP route mounting
+  (`/otlp/v1/{logs,traces,metrics}`), Search health, and Vector Native v2 mTLS
+  status (`/api/vector-native/status`), with full fallback on ClickHouse installs.
+- `preflight` runs transport-specific checks (`--transport hec|http|otlp|native|syslog`)
+  including certificate validation, mandatory mTLS anonymous-client rejection,
+  live gRPC `HealthCheck` (`SERVING`) on `:6000`, and native Syslog TCP checks
+  (`--syslog-port 15514` / `514`).
+- `connect --source S` sends one marker event with the source's token (via HEC,
+  HTTP, or OTLP) and waits until search finds it under `metadata.log_source="S"`.
+  With `--transport native --mtls-dir DIR`, it verifies live `:6000` mTLS + gRPC
+  `HealthCheck`.
 - `verify --source S` searches `metadata.log_source="S"` over the last
-  `--window` minutes (15) and reports how many fresh events arrived and how many
-  were normalized, unparsed or failed to parse. It exits nonzero when there are
-  none.
+  `--window` minutes (15) and reports how many fresh OCSF `1.10.0` events
+  arrived and how many were normalized (`class_uid != 0`), generic/quarantined
+  (`unmapped._fingerprint` on `nano/spool` or `parser_type="generic"` on
+  ClickHouse), or failed to parse (`unmapped._vrl_error` from `nano/etch`,
+  `unmapped.parse_error`, `unmapped.parse_fallback`). It exits nonzero when
+  there are none.
 - `verify --evidence-file FILE --wait-seconds 120` checks one marker per real
   request sent through a collector. The file has one `source marker` pair per
   line; markers are 8–128 letters, digits, `_` or `-`, distinct per request.

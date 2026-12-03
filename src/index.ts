@@ -7,6 +7,7 @@ import { type AddSourceOptions, runAddSource } from "./addSource.js";
 import { type ConnectOptions, runConnect } from "./flow.js";
 import { NanoApiError } from "./core/types.js";
 import { runListSources } from "./listSources.js";
+import { type PreflightCommandOptions, runPreflightOrHealth } from "./preflight.js";
 import { runSyncParsers } from "./syncParsers.js";
 import { type VerifyOptions, runVerify } from "./verifyCmd.js";
 
@@ -252,5 +253,51 @@ program
       fail(err);
     }
   });
+
+for (const mode of ["preflight", "health"] as const) {
+  program
+    .command(mode)
+    .description(
+      mode === "health"
+        ? "Check nano/spool (or ClickHouse) API, ingest (/readyz, /health, HEC, OTLP), search, and Vector Native mTLS health."
+        : "Run transport preflight checks (HTTP, HEC, OTLP, Vector Native v2 :6000 mTLS, native Syslog) before onboarding.",
+    )
+    .option("--url <baseUrl>", "nano base URL (defaults to your saved connection)")
+    .option("--api-key <key>", "nano API key (defaults to your saved connection)")
+    .option("--search-url <url>", "override the search endpoint (split deployments)")
+    .option("--ingest-base <origin>", "dedicated ingest frontend origin (e.g. http://127.0.0.1:18080 or https://ingest.example.com)")
+    .option("--ingest-url <url>", "explicit ingest URL override")
+    .option("--env-file <path>", "path to a nano install .env to read connection details from")
+    .option("--transport <mode>", "transport to validate: http | hec | otlp | native | syslog")
+    .option("--mtls-dir <dir>", "directory containing client.crt, client.key, and ca.crt/server-ca.crt for Vector Native :6000 mTLS")
+    .option("--vector-host <host>", "nano/spool Vector Native host (defaults to the ingest host)")
+    .option("--vector-port <port>", "nano/spool Vector Native port (default 6000)")
+    .option("--syslog-host <host>", "nano/spool native Syslog host (defaults to the ingest host)")
+    .option("--syslog-port <port>", "nano/spool native Syslog TCP port to probe (e.g. 15514 or 514)")
+    .option("--source <source_type>", "optional OCSF source_type to verify via /api/search")
+    .action(async (raw: Record<string, unknown>) => {
+      const opts: PreflightCommandOptions = {
+        url: raw.url as string | undefined,
+        apiKey: raw.apiKey as string | undefined,
+        searchUrl: raw.searchUrl as string | undefined,
+        ingestBase: raw.ingestBase as string | undefined,
+        ingestUrl: raw.ingestUrl as string | undefined,
+        envFile: raw.envFile as string | undefined,
+        transport: raw.transport as string | undefined,
+        mtlsDir: raw.mtlsDir as string | undefined,
+        vectorHost: raw.vectorHost as string | undefined,
+        vectorPort: raw.vectorPort as string | undefined,
+        syslogHost: raw.syslogHost as string | undefined,
+        syslogPort: raw.syslogPort as string | undefined,
+        source: raw.source as string | undefined,
+        mode,
+      };
+      try {
+        await runPreflightOrHealth(opts);
+      } catch (err) {
+        fail(err);
+      }
+    });
+}
 
 program.parseAsync(process.argv).catch(fail);

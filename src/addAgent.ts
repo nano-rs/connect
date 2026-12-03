@@ -178,18 +178,31 @@ export async function runAddAgent(opts: AddAgentOptions): Promise<void> {
  *   • to nano — leaves your network. Always TLS on native, or HTTPS + token on http.
  */
 async function resolveAgentUplink(
-  conn: { baseUrl: string; ingestToken?: string; ingestUrl?: string },
+  conn: { baseUrl: string; apiKey?: string; ingestToken?: string; ingestUrl?: string },
   opts: AddAgentOptions,
 ): Promise<NanoUplink> {
   const nanoHost = new URL(conn.baseUrl).hostname;
-  const toNano = (): NanoUplink =>
-    resolveUplink({
+  const toNano = async (): Promise<NanoUplink> => {
+    let serverCaPem: string | undefined;
+    let detectedPort = NANO_VECTOR_PORT;
+    if (conn.apiKey && (opts.transport ?? "native").toLowerCase() === "native") {
+      try {
+        const vn = await new NanoClient(conn.baseUrl, { apiKey: conn.apiKey }).vectorNativeStatus();
+        if (vn.server_ca_pem) serverCaPem = vn.server_ca_pem;
+        const m = vn.listen_addr ? /:(\d+)$/.exec(vn.listen_addr) : null;
+        if (m) detectedPort = Number(m[1]);
+      } catch {
+        /* optional */
+      }
+    }
+    return resolveUplink({
       baseUrl: conn.baseUrl,
-      target: { host: nanoHost, port: NANO_VECTOR_PORT },
-      opts,
+      target: { host: nanoHost, port: detectedPort },
+      opts: { ...opts, serverCaPem },
       savedIngestUrl: conn.ingestUrl,
       ingestToken: opts.ingestToken ?? conn.ingestToken,
     });
+  };
   const toAggregator = (target: Target): NanoUplink => {
     if (opts.transport === "http") {
       throw new NanoApiError(
@@ -200,7 +213,7 @@ async function resolveAgentUplink(
     return { transport: "native", target, ingestUrl: "", tls: { enabled: false } };
   };
 
-  if (opts.toNano) return toNano();
+  if (opts.toNano) return await toNano();
   if (opts.target) return toAggregator(parseHostPort(opts.target, DEFAULT_AGGREGATOR_PORT));
   if (opts.nonInteractive) {
     throw new NanoApiError("Pass --target <aggregator-host[:port]> or --to-nano.");
@@ -214,7 +227,7 @@ async function resolveAgentUplink(
       ],
     }),
   ) as string;
-  if (where === "nano") return toNano();
+  if (where === "nano") return await toNano();
   const hp = orExit(
     await text({
       message: "Aggregator address (host or host:port)",

@@ -1,38 +1,85 @@
 import { readFileSync } from "node:fs";
-import { log } from "@clack/prompts";
+import { intro, log, outro } from "@clack/prompts";
 import pc from "picocolors";
-import { unauthenticatedVectorWarning } from "./core/target.js";
-import { probeNativeTls } from "./core/tlsProbe.js";
+import { NanoClient } from "./core/api.js";
+import { resolveSavedConnection } from "./core/connection.js";
+import {
+  isNanoSpoolVersion,
+  NANO_SPOOL_INGEST_PORT,
+  originOfUrl,
+  parseSemver,
+} from "./core/endpoints.js";
+import { probeIngestHealth, probeOtlpEndpoints } from "./core/ingest.js";
+import { unauthenticatedVectorWarning, validateHost, validatePort } from "./core/target.js";
+import { probeNativeTls, probeTcpPort, probeVectorGrpcHealth } from "./core/tlsProbe.js";
 import { NanoApiError } from "./core/types.js";
-import type { NanoUplink } from "./core/uplink.js";
+import { type NanoUplink, resolveMtls } from "./core/uplink.js";
 
 /**
- * Probe a Vector-native uplink before generating anything, so a handshake that can never succeed
- * fails HERE — with instructions — instead of shipping a collector that buffers silently forever.
- * Deployed tenants require the deployment's mTLS client certificate on this port; without
- * --mtls-dir the old behavior was a clean-looking setup and then "no data in the UI".
+ * Probe a Vector-native v2 uplink (`:6000`) before generating anything, so a handshake that can
+ * never succeed fails HERE — with instructions — instead of shipping a collector that buffers
+ * silently forever. Works seamlessly against `nano/spool`'s built-in gRPC/mTLS front door (zero
+ * external Vector sidecar required) as well as legacy managed listeners.
  */
 export async function preflightNativeUplink(uplink: NanoUplink, baseUrl: string): Promise<void> {
   if (uplink.transport !== "native" || !uplink.tls.enabled) return;
   const where = `${uplink.target.host}:${uplink.target.port}`;
 
   if (uplink.mtlsSource) {
+    const cert = readFileSync(uplink.mtlsSource.crt, "utf8");
+    const key = readFileSync(uplink.mtlsSource.key, "utf8");
+    const ca = uplink.tls.mtls?.caFile
+      ? uplink.mtlsSource.ca
+        ? readFileSync(uplink.mtlsSource.ca, "utf8")
+        : uplink.mtlsSource.caPem
+      : undefined;
+
+    const grpc = await probeVectorGrpcHealth(uplink.target, {
+      cert,
+      key,
+      ...(ca ? { ca, verifyServer: true } : { verifyServer: false }),
+    });
+    if (grpc.status === "serving") {
+      log.info(
+        `${where} accepted your mTLS client certificate and answered Vector v2 HealthCheck: SERVING.`,
+      );
+      return;
+    }
+    if (grpc.status === "server-ca-mismatch") {
+      log.warn(
+        `${where} server certificate did not verify against your CA (${grpc.detail}). ` +
+          `Check ca.crt / server-ca.crt matches this deployment's Vector Native listener.`,
+      );
+      return;
+    }
+    if (grpc.status === "client-cert-required") {
+      log.warn(
+        `${where} rejected the handshake even WITH your client certificate (${grpc.detail}). ` +
+          `Check the bundle is active on THIS deployment (Settings → Vector mTLS or GET /api/vector-native/certs).`,
+      );
+      return;
+    }
+    // Fall back to TLS-only probe (covers non-gRPC / older listeners where HealthCheck isn't implemented).
     const probe = await probeNativeTls(uplink.target, {
-      cert: readFileSync(uplink.mtlsSource.crt, "utf8"),
-      key: readFileSync(uplink.mtlsSource.key, "utf8"),
+      cert,
+      key,
+      ...(ca ? { ca, verifyServer: true } : { verifyServer: false }),
     });
     if (probe.status === "ok") {
       log.info(`${where} accepted your mTLS client certificate.`);
+    } else if (probe.status === "server-ca-mismatch") {
+      log.warn(
+        `${where} server certificate failed verification (${probe.detail}). Check ca.crt / server-ca.crt.`,
+      );
     } else if (probe.status === "client-cert-required") {
-      // The bundle is present but the server still refused the handshake — almost always a
-      // bundle from a different deployment. Warn rather than fail: the check happens from THIS
-      // machine and generation may be for another.
       log.warn(
         `${where} rejected the handshake even WITH your client certificate (${probe.detail}). ` +
-          `Check the bundle is from THIS deployment (app.nano.rs → your deployment → Credentials → Vector mTLS).`,
+          `Check the bundle is from THIS deployment (Settings → Vector mTLS).`,
       );
     } else {
-      log.warn(`Couldn't reach ${where} from this machine (${probe.detail}) — skipping the mTLS check. The collector may still reach it.`);
+      log.warn(
+        `Couldn't reach ${where} from this machine (${probe.detail}) — skipping the mTLS check. The collector may still reach it.`,
+      );
     }
     return;
   }
@@ -41,15 +88,15 @@ export async function preflightNativeUplink(uplink: NanoUplink, baseUrl: string)
   if (probe.status === "client-cert-required") {
     throw new NanoApiError(
       `${where} rejected the TLS handshake (${probe.detail}) — this deployment requires an mTLS client ` +
-        `certificate, and a collector generated without one would buffer forever and never deliver. ` +
-        `Download the bundle (app.nano.rs → your deployment → Credentials → Vector mTLS → Download bundle) ` +
-        `and re-run with --mtls-dir <folder>, or use --transport http (token-authenticated HTTPS).`,
+        `certificate (mandatory on nano/spool's built-in :6000 listener), and a collector generated without ` +
+        `one would buffer forever and never deliver. Mint/download a bundle (Settings → Vector mTLS or ` +
+        `POST /api/vector-native/certs) and re-run with --mtls-dir <folder>, or use --transport http.`,
     );
   }
   if (probe.status === "unreachable") {
     log.warn(
       `Couldn't reach ${where} from this machine (${probe.detail}) — can't check whether it requires an ` +
-        `mTLS client certificate. If this is a deployed tenant it almost certainly does: pass ` +
+        `mTLS client certificate. nano/spool's :6000 front door enforces mandatory mTLS: pass ` +
         `${pc.cyan("--mtls-dir <bundle-folder>")} or use ${pc.cyan("--transport http")}. Continuing.`,
     );
     return;
@@ -57,4 +104,278 @@ export async function preflightNativeUplink(uplink: NanoUplink, baseUrl: string)
   // Handshake succeeded with no client certificate — the port is genuinely open to anyone.
   const warning = unauthenticatedVectorWarning(baseUrl, uplink.target.host, uplink.target.port);
   if (warning) log.warn(warning);
+}
+
+export interface PreflightCommandOptions {
+  url?: string;
+  apiKey?: string;
+  searchUrl?: string;
+  ingestBase?: string;
+  ingestUrl?: string;
+  envFile?: string;
+  transport?: string;
+  mtlsDir?: string;
+  vectorHost?: string;
+  vectorPort?: string;
+  syslogHost?: string;
+  syslogPort?: string;
+  source?: string;
+  mode: "health" | "preflight";
+}
+
+/**
+ * Live health and transport preflight checks against `nano/spool` (and ClickHouse backwards compat).
+ * Never assumes ClickHouse or a server-side Vector sidecar.
+ */
+export async function runPreflightOrHealth(opts: PreflightCommandOptions): Promise<void> {
+  const conn = resolveSavedConnection(opts);
+  const client = new NanoClient(conn.baseUrl, { apiKey: conn.apiKey, searchUrl: conn.searchUrl });
+  const title = opts.mode === "health" ? " nano connect · health " : " nano connect · preflight ";
+  intro(pc.inverse(title));
+
+  let failures = 0;
+
+  // 1. Control-plane API + setup + version/edition
+  try {
+    const setup = await client.setupStatus();
+    log.info(`API (${conn.baseUrl}): reachable, initialized=${setup.initialized}`);
+    if (!setup.initialized) {
+      log.warn("Instance has not completed initial setup yet.");
+    }
+  } catch (err) {
+    failures++;
+    log.error(`API (${conn.baseUrl}) unreachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let serverVersion: string | undefined;
+  let edition: string | undefined;
+  try {
+    const caps = await client.capabilities();
+    edition = caps.edition;
+    serverVersion = caps.version;
+    const parsed = parseSemver(caps.version);
+    const verLabel = parsed
+      ? `${parsed.raw}${isNanoSpoolVersion(caps.version) ? " (nano/spool)" : ""}`
+      : caps.version;
+    log.info(`Capabilities: edition=${caps.edition}, version=${verLabel}`);
+  } catch {
+    log.info(pc.dim("Capabilities endpoint unavailable (older deployment or restricted access)."));
+  }
+
+  // 2. Discover ingest endpoints (HTTP, HEC, OTLP)
+  let ingestOrigin: string | undefined;
+  let hecOrigin: string | undefined;
+  let tokenDelivery: string | undefined;
+  if (opts.ingestUrl) {
+    ingestOrigin = originOfUrl(opts.ingestUrl);
+  } else if (opts.ingestBase) {
+    ingestOrigin = originOfUrl(opts.ingestBase);
+  }
+
+  if (conn.apiKey) {
+    try {
+      const ep = await client.ingestEndpoint();
+      tokenDelivery = ep.token_delivery;
+      if (!ingestOrigin) ingestOrigin = originOfUrl(ep.base_url);
+      const epBasePort = new URL(ep.base_url).port;
+      const epHecPort = new URL(ep.hec_url).port;
+      hecOrigin = opts.ingestBase && epBasePort === epHecPort
+        ? ingestOrigin
+        : originOfUrl(ep.hec_url);
+      log.info(
+        `Ingest endpoint: base=${ep.base_url}, hec=${ep.hec_url}, token_delivery=${ep.token_delivery}`,
+      );
+    } catch (err) {
+      log.warn(
+        `Could not read /api/log-sources/ingest-endpoint (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  if (!ingestOrigin) {
+    const u = new URL(conn.baseUrl);
+    const formattedHost = u.hostname.includes(":") ? `[${u.hostname}]` : u.hostname;
+    ingestOrigin = isNanoSpoolVersion(serverVersion)
+      ? `${u.protocol}//${formattedHost}:${NANO_SPOOL_INGEST_PORT}`
+      : conn.baseUrl;
+  }
+  if (!hecOrigin) hecOrigin = ingestOrigin;
+
+  // 3. Ingest front-door health (/readyz, /health, /services/collector/health)
+  const ingestHealth = await probeIngestHealth(ingestOrigin, hecOrigin);
+  if (ingestHealth.isNanoSpool) {
+    const backend = `nano/spool (${ingestHealth.origin})`;
+    if (ingestHealth.ready) {
+      log.info(
+        `Ingest ${backend}: ready (status=${ingestHealth.status}, parsers_loaded=${ingestHealth.parsersLoaded ?? "?"}, paused=${Boolean(ingestHealth.ingestionPaused)}, backpressure=${Boolean(ingestHealth.diskBackpressured)})`,
+      );
+    } else {
+      failures++;
+      log.error(
+        `Ingest ${backend}: NOT ready (status=${ingestHealth.status}${ingestHealth.detail ? `, ${ingestHealth.detail}` : ""})`,
+      );
+    }
+  } else if (ingestHealth.ready) {
+    log.info(`Ingest (${ingestHealth.origin}): reachable (status=${ingestHealth.status})`);
+  } else {
+    failures++;
+    log.error(
+      `Ingest (${ingestHealth.origin}): unhealthy (${ingestHealth.status}${ingestHealth.detail ? `: ${ingestHealth.detail}` : ""})`,
+    );
+  }
+
+  if (ingestHealth.hecHealthy === true) {
+    log.info(`Splunk HEC (${hecOrigin}/services/collector/health): healthy (HTTP 200)`);
+  } else if (opts.transport === "hec" || ingestHealth.isNanoSpool) {
+    failures++;
+    log.error(
+      `Splunk HEC (${hecOrigin}/services/collector/health): unhealthy (HTTP ${ingestHealth.hecStatusCode ?? "unreachable"})`,
+    );
+  }
+
+  // 4. OTLP/HTTP endpoint verification (/otlp/v1/{logs,traces,metrics})
+  if (opts.transport === "otlp" || opts.mode === "health" || opts.mode === "preflight") {
+    const otlp = await probeOtlpEndpoints(ingestOrigin);
+    if (otlp.reachable) {
+      log.info(
+        `OTLP/HTTP (${ingestOrigin}/otlp/v1/*): mounted (logs=${otlp.logsStatus}, traces=${otlp.tracesStatus}, metrics=${otlp.metricsStatus})`,
+      );
+    } else if (opts.transport === "otlp") {
+      failures++;
+      log.error(
+        `OTLP/HTTP (${ingestOrigin}/otlp/v1/*): unreachable or missing route (logs=${otlp.logsStatus ?? "err"}, traces=${otlp.tracesStatus ?? "err"}, metrics=${otlp.metricsStatus ?? "err"})`,
+      );
+    }
+  }
+
+  // 5. Search service health + OCSF 1.10.0 queryability
+  try {
+    const sh = await client.searchHealth();
+    if (sh.nano_ocsf) {
+      log.info(
+        `Search (nano/spool): status=${sh.status}, segments=${sh.nano_ocsf.segments ?? "?"}, rows=${sh.nano_ocsf.total_rows ?? "?"}, pressure=${sh.nano_ocsf.pressure ?? "normal"}`,
+      );
+    } else {
+      log.info(`Search health: status=${sh.status}`);
+    }
+  } catch {
+    if (conn.apiKey) {
+      const state = await client.validateApiKey();
+      if (state === "ok") {
+        log.info("Search API: reachable and authenticated.");
+      } else {
+        failures++;
+        log.error(`Search API check failed (${state}).`);
+      }
+    }
+  }
+
+  // 6. Vector Native v2 mTLS (:6000) status & live gRPC/mTLS preflight
+  let serverCaPem: string | undefined;
+  let detectedPort = 6000;
+  if (conn.apiKey) {
+    try {
+      const vn = await client.vectorNativeStatus();
+      if (vn.server_ca_pem) serverCaPem = vn.server_ca_pem;
+      if (vn.listen_addr) {
+        const m = /:(\d+)$/.exec(vn.listen_addr);
+        if (m) detectedPort = Number(m[1]);
+      }
+      log.info(
+        `Vector Native v2 mTLS: enabled=${vn.enabled}, listen=${vn.listen_addr ?? "unset"}, nodes=${vn.ingest_nodes_enabled}/${vn.ingest_nodes_total}, client_cas=${vn.client_ca_count}${vn.server_not_after ? `, server_cert_expires=${vn.server_not_after}` : ""}`,
+      );
+      if (opts.transport === "native" && !vn.enabled) {
+        failures++;
+        log.error("Vector Native v2 mTLS listener is disabled on this nano/spool instance.");
+      }
+    } catch {
+      if (opts.transport === "native") {
+        log.warn("GET /api/vector-native/status unavailable (legacy deployment or missing log_sources:view).");
+      }
+    }
+  }
+
+  if (opts.transport === "native" || opts.mtlsDir || opts.vectorHost || opts.vectorPort) {
+    if (opts.vectorHost) validateHost(opts.vectorHost, "--vector-host");
+    const host = opts.vectorHost ?? new URL(ingestOrigin).hostname;
+    const port = validatePort(Number(opts.vectorPort ?? detectedPort), "--vector-port");
+    const target = { host, port };
+
+    // 6a. Confirm mandatory mTLS enforcement (anonymous client must be rejected)
+    const anon = await probeNativeTls(target);
+    if (anon.status === "client-cert-required") {
+      log.info(`Vector Native ${host}:${port}: mandatory mTLS enforced (rejected anonymous client: ${anon.detail}).`);
+    } else if (anon.status === "ok") {
+      log.warn(`Vector Native ${host}:${port}: accepted anonymous TLS connection without client certificate.`);
+    } else {
+      failures++;
+      log.error(`Vector Native ${host}:${port}: unreachable (${anon.detail}).`);
+    }
+
+    // 6b. If --mtls-dir is supplied, validate certs and verify live mTLS + gRPC HealthCheck
+    if (opts.mtlsDir) {
+      const mtls = resolveMtls(opts.mtlsDir, host, serverCaPem);
+      if (!mtls) {
+        failures++;
+        log.error(`No mTLS bundle found in ${opts.mtlsDir}.`);
+      } else {
+        const cert = readFileSync(mtls.source.crt, "utf8");
+        const key = readFileSync(mtls.source.key, "utf8");
+        const ca = mtls.source.ca ? readFileSync(mtls.source.ca, "utf8") : mtls.source.caPem;
+        const grpc = await probeVectorGrpcHealth(target, {
+          cert,
+          key,
+          ...(ca ? { ca, verifyServer: true } : { verifyServer: false }),
+        });
+        if (grpc.status === "serving") {
+          log.info(`Vector Native ${host}:${port}: mTLS + gRPC HealthCheck SERVING (grpc-status=0).`);
+        } else {
+          failures++;
+          log.error(`Vector Native ${host}:${port}: mTLS HealthCheck failed (${grpc.status}: ${grpc.detail}).`);
+        }
+      }
+    } else if (opts.transport === "native") {
+      failures++;
+      log.error("Pass --mtls-dir <dir> with client.crt, client.key, and ca.crt/server-ca.crt for --transport native.");
+    }
+  }
+
+  // 7. Native Syslog (:15514 / :514) reachability check when requested
+  if (opts.transport === "syslog" || opts.syslogPort || opts.syslogHost) {
+    if (opts.syslogHost) validateHost(opts.syslogHost, "--syslog-host");
+    const host = opts.syslogHost ?? new URL(ingestOrigin).hostname;
+    const port = validatePort(Number(opts.syslogPort ?? 514), "--syslog-port");
+    const tcp = await probeTcpPort({ host, port });
+    if (tcp.ok) {
+      log.info(`Native Syslog TCP ${host}:${port}: reachable.`);
+    } else {
+      failures++;
+      log.error(`Native Syslog TCP ${host}:${port}: unreachable (${tcp.detail ?? "connection failed"}).`);
+    }
+  }
+
+  // 8. Optional OCSF 1.10.0 source verification check
+  if (opts.source && conn.apiKey) {
+    const now = Date.now();
+    const start = new Date(now - 15 * 60_000).toISOString();
+    const end = new Date(now + 60_000).toISOString();
+    try {
+      const res = await client.search(`metadata.log_source="${opts.source}"`, start, end, 5);
+      log.info(`OCSF search check (metadata.log_source="${opts.source}"): ${res.results.length} recent sample(s).`);
+    } catch (err) {
+      failures++;
+      log.error(`OCSF search check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (tokenDelivery === "none") {
+    log.warn("Token delivery is 'none' — per-source ingest tokens cannot be issued on this deployment.");
+  }
+
+  if (failures > 0) {
+    outro(pc.red(`${opts.mode === "health" ? "Health" : "Preflight"} failed (${failures} issue${failures === 1 ? "" : "s"}).`));
+    throw new NanoApiError(`${opts.mode} check failed with ${failures} error(s).`);
+  }
+  const summary = edition ? ` (${edition}${serverVersion ? ` ${serverVersion}` : ""})` : "";
+  outro(pc.green(`${opts.mode === "health" ? "Health" : "Preflight"} passed${summary}.`));
 }

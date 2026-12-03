@@ -260,4 +260,85 @@ with tempfile.TemporaryDirectory(prefix='connect-tests-') as td:
     run('rotate-token','--source','cisco_asa',extra={'MOCK_REVOKE_FAIL':'1'},ok=False)
     run('rotate-token','--source','cisco_asa')
     assert len([t for t in state()['tokens'] if t['route_key']=='cisco_asa' and t['state']=='active'])==1
+
+    # --- nano/spool (v2.5.0-rc.1) coverage: :18080 direct ingest, :6000 Vector Native v2 mTLS,
+    # OTLP, native Syslog, health/preflight, OCSF 1.10.0 verify, and ClickHouse backwards compat ---
+    spool={'MOCK_NANOSPOOL':'1','MOCK_EDITION':'enterprise','MOCK_VERSION':'2.5.0-rc.1','NANO_URL':'http://127.0.0.1:3000'}
+    reset()
+    # 1. Direct :18080 ingest resolution (HTTP, HEC, OTLP) + loopback alias handling
+    p=run('add-source','--sources','cisco_asa',extra=spool)
+    assert sink_url()=='http://localhost:18080',sink_url()
+    run('add-source','--sources','cisco_asa','--transport','http',extra=spool)
+    assert sink_url()=='http://localhost:18080/ingest',sink_url()
+    # Explicit 127.0.0.1:18080 must NOT be rejected as app host (127.0.0.1:3000), while 127.0.0.1:3000 IS rejected!
+    run('add-source','--sources','cisco_asa','--ingest-base','http://127.0.0.1:18080',extra=spool)
+    assert sink_url()=='http://127.0.0.1:18080',sink_url()
+    run('add-source','--sources','cisco_asa','--ingest-base','http://127.0.0.1:3000',extra=spool,ok=False)
+    # Port-less HEC URL (e.g. edge HTTPS :443) must not corrupt the URL with `${hec##*:}`.
+    reset();run('add-source','--sources','cisco_asa','--ingest-base','https://ingest2.spool.test',
+                extra={'MOCK_NANOSPOOL':'1','MOCK_INGEST_BASE':'https://ingest.spool.test','MOCK_HEC_URL':'https://ingest.spool.test'})
+    assert sink_url()=='https://ingest2.spool.test',sink_url()
+    # 2. health & preflight on nano/spool (2.5.0-rc.1) and ClickHouse (2.0.0)
+    reset()
+    p=run('health',extra=spool)
+    assert '2.5.0-rc.1 (nano/spool)' in p.stdout and 'Ingest nano/spool' in p.stdout and 'Vector Native v2 mTLS: enabled=true' in p.stdout and 'health passed (nano/spool 2.5.0-rc.1)' in p.stdout,p.stdout
+    run('health',extra=dict(spool,MOCK_READYZ_FAIL='1'),ok=False)
+    p=run('preflight','--transport','otlp',extra=spool)
+    assert 'OTLP/HTTP' in p.stdout and 'preflight passed (nano/spool 2.5.0-rc.1)' in p.stdout,p.stdout
+    # ClickHouse backwards-compatible health check (no /readyz, no /vector-native/status, HEC healthy)
+    reset()
+    p=run('health')
+    assert 'Splunk HEC' in p.stdout and 'health passed (ClickHouse 2.0.0)' in p.stdout,p.stdout
+    # 3. OTLP connectivity test on nano/spool
+    reset()
+    p=run('connect','--source','cisco_asa','--transport','otlp',extra=spool)
+    assert 'Connectivity event searchable' in p.stdout,p.stdout
+    # 4. Vector Native v2 mTLS (:6000) onboarding, cert verification & preflight
+    mtls_dir=tmp/'mtls'; mtls_dir.mkdir()
+    ca_key=tmp/'ca.key'; ca_crt=mtls_dir/'server-ca.crt'; cli_key=mtls_dir/'client.key'; cli_csr=tmp/'cli.csr'; cli_crt=mtls_dir/'client.crt'; other_key=tmp/'other.key'
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(ca_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','req','-x509','-new','-key',str(ca_key),'-days','2','-subj','/O=nano/CN=nano-spool-test-ca','-out',str(ca_crt)],check=True,capture_output=True)
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(cli_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','ecparam','-name','prime256v1','-genkey','-noout','-out',str(other_key)],check=True,capture_output=True)
+    subprocess.run(['openssl','req','-new','-key',str(cli_key),'-subj','/O=nano vector-native sender/CN=edge-1','-out',str(cli_csr)],check=True,capture_output=True)
+    subprocess.run(['openssl','x509','-req','-in',str(cli_csr),'-CA',str(ca_crt),'-CAkey',str(ca_key),'-CAcreateserial','-CAserial',str(tmp/'ca.srl'),'-days','2','-out',str(cli_crt)],check=True,capture_output=True)
+    reset()
+    p=run('preflight','--transport','native','--mtls-dir',str(mtls_dir),'--vector-host','127.0.0.1','--vector-port','6000',extra=spool)
+    assert 'mandatory mTLS enforced' in p.stdout and 'mTLS + gRPC HealthCheck SERVING' in p.stdout,p.stdout
+    p=run('connect','--transport','native','--mtls-dir',str(mtls_dir),'--vector-host','127.0.0.1','--vector-port','6000',extra=spool)
+    assert 'HealthCheck SERVING' in p.stdout,p.stdout
+    run('preflight','--transport','native','--mtls-dir',str(mtls_dir),'--vector-host','127.0.0.1','--vector-port','6000',extra=dict(spool,MOCK_MTLS_REJECT='1'),ok=False)
+    p=run('add-source','--sources','cisco_asa','--transport','native','--mtls-dir',str(mtls_dir),'--vector-host','127.0.0.1',extra=spool)
+    c=config(); assert c['sinks']['nano_vector']['type']=='vector' and c['sinks']['nano_vector']['version']=='2'
+    assert c['sinks']['nano_vector']['address']=='127.0.0.1:6000'
+    assert c['sinks']['nano_vector']['tls']['ca_file']=='/etc/vector/tls/ca.crt'
+    assert c['sinks']['nano_vector']['tls']['crt_file']=='/etc/vector/tls/client.crt'
+    assert c['sinks']['nano_vector']['tls']['key_file']=='/etc/vector/tls/client.key'
+    assert stat.S_IMODE((tmp/'out/tls/client.key').stat().st_mode)==0o600
+    assert stat.S_IMODE((tmp/'out/tls').stat().st_mode)==0o700
+    assert './tls:/etc/vector/tls:ro' in (tmp/'out/docker-compose.yml').read_text()
+    validate('nano/spool Vector Native v2 mTLS')
+    # Mismatched client cert/key must fail closed
+    bad_mtls=tmp/'bad-mtls'; bad_mtls.mkdir()
+    shutil.copy(cli_crt,bad_mtls/'client.crt'); shutil.copy(other_key,bad_mtls/'client.key')
+    run('add-source','--sources','cisco_asa','--transport','native','--mtls-dir',str(bad_mtls),extra=spool,ok=False)
+    # 5. OCSF 1.10.0 verify classification (nano/spool dotted fields: _vrl_error, _fingerprint, metadata.version)
+    reset()
+    spool_rows=[
+        {'class_uid':6003,'source_type':'cisco_asa','metadata.log_source':'cisco_asa','metadata.version':'1.10.0'},
+        {'class_uid':0,'source_type':'cisco_asa','metadata.log_source':'cisco_asa','metadata.version':'1.10.0','unmapped._fingerprint':'fp-123'},
+        {'class_uid':0,'source_type':'cisco_asa','metadata.log_source':'cisco_asa','metadata.version':'1.10.0','unmapped._fingerprint':'pipefail:9','unmapped._vrl_error':'bad json'},
+    ]
+    p=run('verify','--source','cisco_asa',extra=dict(spool,MOCK_RESULTS=json.dumps(spool_rows)))
+    assert '3 fresh events' in p.stdout and '1 normalized, 1 generic, 1 parser failures' in p.stdout and '[OCSF 1.10.0]' in p.stdout,p.stdout
+    # 6. Native Syslog TCP reachability preflight (ephemeral local TCP socket)
+    import socket as _sock
+    srv=_sock.socket(_sock.AF_INET,_sock.SOCK_STREAM); srv.bind(('127.0.0.1',0)); srv.listen(1)
+    try:
+        sp=srv.getsockname()[1]
+        p=run('preflight','--transport','syslog','--syslog-host','127.0.0.1','--syslog-port',str(sp),extra=spool)
+        assert f'Native Syslog TCP 127.0.0.1:{sp}: reachable' in p.stdout,p.stdout
+    finally:
+        srv.close()
+
 print(f'PASS: {count} offline CLI checks ({BASH})')

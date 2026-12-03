@@ -3,29 +3,80 @@
 import json, os, pathlib, sys, hashlib, re
 args=sys.argv[1:]
 def arg(k): return args[args.index(k)+1]
+def has(k): return k in args
 root=pathlib.Path(os.environ['MOCK_ROOT']); f=root/'state.json'
 s=json.loads(f.read_text()) if f.exists() else {'tokens':[], 'calls':[], 'events':[], 'seq':0}
 url=args[-1]; path=url.split('/api/',1)[-1]; method=arg('--request')
 headers=pathlib.Path(arg('--header')[1:]).read_text()
-body=pathlib.Path(arg('--data-binary')[1:]).read_text(); data=json.loads(body) if body else {}
+raw_body=pathlib.Path(arg('--data-binary')[1:]).read_bytes()
+# Handle Vector Native v2 gRPC HealthCheck over mTLS (binary frame, not JSON)
+if url.endswith('/vector.Vector/HealthCheck'):
+    s['calls'].append([method, 'vector.Vector/HealthCheck'])
+    f.write_text(json.dumps(s))
+    if not (has('--cert') and has('--key')) or os.getenv('MOCK_MTLS_REJECT'):
+        sys.stderr.write('curl: (56) SSL alert certificate required\n')
+        sys.exit(56)
+    if os.getenv('MOCK_MTLS_CA_ERR'):
+        sys.stderr.write('curl: (60) SSL certificate problem: unable to verify\n')
+        sys.exit(60)
+    if has('--dump-header'):
+        pathlib.Path(arg('--dump-header')).write_text('HTTP/2 200\r\ncontent-type: application/grpc\r\ngrpc-status: 0\r\n\r\n')
+    pathlib.Path(arg('--output')).write_bytes(bytes.fromhex('00000000020801'))
+    print('200', end='')
+    sys.exit(0)
+body=raw_body.decode('utf-8'); data=json.loads(body) if body else {}
 status=200; result={}
+is_spool=os.getenv('MOCK_NANOSPOOL')=='1'
 sts=['cisco_asa','palo_alto','fortinet','cisco_ios','juniper_srx','sonicwall','pfsense','linux_syslog','f5_bigip','windows_event','windows_sysmon','linux_journald','linux_sysmon','application','routeros','apache_access']
 sources=[dict(source_id='src-'+st,route_key=st,enabled=True) for st in sts if not (os.getenv('MOCK_MISSING')==st and not s.get('published'))]
 if os.getenv('MOCK_DISABLED'): sources=[dict(x,enabled=False) for x in sources]
 s['calls'].append([method,path])
 if os.getenv('MOCK_HTTP_ERROR'): status=int(os.environ['MOCK_HTTP_ERROR'])
-elif path=='capabilities': result={'edition':os.getenv('MOCK_EDITION','open'),'version':'2.0.0','capabilities':{}}
+elif path=='capabilities': result={'edition':os.getenv('MOCK_EDITION','open'),'version':os.getenv('MOCK_VERSION','2.5.0-rc.1' if is_spool else '2.0.0'),'capabilities':{}}
 elif path=='log-sources/ingest-endpoint':
     status=int(os.getenv('MOCK_ENDPOINT_STATUS','200'))
-    base=os.getenv('MOCK_INGEST_BASE') or 'https://nano.test'
+    base=os.getenv('MOCK_INGEST_BASE') or ('http://localhost:18080' if is_spool else 'https://nano.test')
     host=base.split('://',1)[1].split(':')[0]
-    result={'base_url':base,'hostname':host,'scheme':'https','nano_https_url':base+'/ingest','otlp_logs_url':base+'/otlp/v1/logs',
-            'otlp_traces_url':base+'/otlp/v1/traces','otlp_metrics_url':base+'/otlp/v1/metrics','hec_url':'https://'+host+':18088',
-            'hec_event_url':'https://'+host+':18088/services/collector/event','hec_health_url':'https://'+host+':18088/services/collector/health',
-            'configured':bool(os.getenv('MOCK_INGEST_BASE')),'token_delivery':os.getenv('MOCK_DELIVERY','shared_volume')}
+    scheme=base.split('://',1)[0]
+    hec_url=os.getenv('MOCK_HEC_URL') or (base if is_spool else 'https://'+host+':18088')
+    result={'base_url':base,'hostname':host,'scheme':scheme,'nano_https_url':base+'/ingest','otlp_logs_url':base+'/otlp/v1/logs',
+            'otlp_traces_url':base+'/otlp/v1/traces','otlp_metrics_url':base+'/otlp/v1/metrics','hec_url':hec_url,
+            'hec_event_url':hec_url+'/services/collector/event','hec_health_url':hec_url+'/services/collector/health',
+            'configured':bool(os.getenv('MOCK_INGEST_BASE') or is_spool),'token_delivery':os.getenv('MOCK_DELIVERY','http' if is_spool else 'shared_volume')}
+elif path=='vector-native/status':
+    if is_spool or os.getenv('MOCK_VECTOR_NATIVE')=='1':
+        result={'enabled':os.getenv('MOCK_VN_ENABLED','true')=='true','listen_addr':os.getenv('MOCK_VN_LISTEN','127.0.0.1:6000'),
+                'server_ca_pem':os.getenv('MOCK_VN_SERVER_CA') or None,'server_not_after':'2027-01-01T00:00:00Z',
+                'client_ca_count':1,'ui_client_ca_count':0,'ingest_nodes_total':1,'ingest_nodes_enabled':1,'ingest_nodes_reachable':1,'nodes':[]}
+    else: status=404
+elif url.endswith('/readyz'):
+    if is_spool:
+        ready=os.getenv('MOCK_READYZ_FAIL')!='1'
+        status=200 if ready else 503
+        result={'status':'ready' if ready else 'not_ready','ready':ready,'ingestion_paused':False,'disk_backpressured':not ready,'parsers_loaded':69}
+    else: status=404
+elif url.endswith('/services/collector/health'):
+    result={'code':17,'text':'HEC is healthy'}
+elif url.endswith('/health'):
+    if is_spool and ':3002/' in url:
+        result={'status':'ok','nano_ocsf':{'segments':108,'total_rows':684485,'pressure':'normal'}}
+    elif is_spool:
+        result={'status':'ok','ready':True,'parsers_loaded':69}
+    else:
+        result={'status':'ok'}
+elif '/otlp/v1/' in url:
+    if 'Authorization:' not in headers:
+        status=401; result={'error':'unauthorized'}
+    else:
+        s.setdefault('ingest_urls',[]).append(url)
+        token=re.search(r'Authorization: Bearer (\S+)',headers).group(1)
+        cred=next(t for t in s['tokens'] if t['token_prefix']==token[:12])
+        msg=json.dumps(data)
+        s['events'].append({'message':msg,'metadata':{'log_source':cred['route_key'],'version':'1.10.0'},'class_uid':6003,'source_type':cred['route_key']})
+        result={'partialSuccess':{}}
 elif path=='setup/status': result={'initialized':True}
 elif path=='ingest-tokens' and method=='GET':
-    result={'tokens':s['tokens'],'sources':sources,'delivery':os.getenv('MOCK_DELIVERY','shared_volume'),'install_token':{'name':'install','state':'not_configured'}}
+    result={'tokens':s['tokens'],'sources':sources,'delivery':os.getenv('MOCK_DELIVERY','http' if is_spool else 'shared_volume'),'install_token':{'name':'install','state':'not_configured'}}
     if os.getenv('MOCK_LEGACY'): del result['sources']
 elif path=='ingest-tokens' and method=='POST':
     s['seq']+=1; cid='cred-'+str(s['seq']); tok='nit_'+('%08d'%s['seq'])+'-fixture-secret'
@@ -60,7 +111,7 @@ elif path=='search':
         st, marker=re.fullmatch(r'metadata.log_source="([a-z0-9_-]+)" AND "([A-Za-z0-9_-]+)"',data['query']).groups()
         s['evidence_searches']=s.get('evidence_searches',0)+1
         if os.getenv('MOCK_DELAYED_EVIDENCE') and st=='palo_alto' and s['evidence_searches']==2: rows=[]
-        rows=[r for r in rows if marker in json.dumps(r) and r.get('metadata',{}).get('log_source',r.get('metadata.log_source'))==st]
+        rows=[r for r in rows if marker in json.dumps(r) and r.get('metadata',{}).get('log_source',r.get('metadata.log_source',r.get('source_type')))==st]
     result={'results':rows,'total_count':len(rows)}
 elif path=='auth/login':result={'tokens':{'access_token':'fixture-jwt-secret'}}
 elif path=='api-keys':result={'id':'key-1','key':'fixture-api-secret'}

@@ -103,6 +103,74 @@ export interface DeploymentResult {
   message?: string;
 }
 
+/** Response shape of GET /api/capabilities. */
+export interface CapabilitiesResponse {
+  edition: string;
+  version: string;
+  capabilities?: Record<string, boolean>;
+}
+
+/** Response shape of GET /api/log-sources/ingest-endpoint. */
+export interface IngestEndpointResponse {
+  base_url: string;
+  hostname: string;
+  scheme: string;
+  nano_https_url: string;
+  otlp_logs_url: string;
+  otlp_traces_url: string;
+  otlp_metrics_url: string;
+  hec_url: string;
+  hec_event_url: string;
+  hec_health_url: string;
+  configured: boolean;
+  token_delivery: string;
+}
+
+/** Per-node status inside GET /api/vector-native/status. */
+export interface VectorNativeNodeStatus {
+  url: string;
+  reachable: boolean;
+  enabled: boolean;
+  listen_addr?: string | null;
+  client_ca_count: number;
+  ui_client_ca_count: number;
+  error?: string | null;
+}
+
+/** Response shape of GET /api/vector-native/status (nano/spool native :6000 mTLS listener). */
+export interface VectorNativeStatusResponse {
+  enabled: boolean;
+  listen_addr?: string | null;
+  server_ca_pem?: string | null;
+  server_not_after?: string | null;
+  client_ca_count: number;
+  ui_client_ca_count: number;
+  ingest_nodes_total: number;
+  ingest_nodes_enabled: number;
+  ingest_nodes_reachable: number;
+  nodes: VectorNativeNodeStatus[];
+}
+
+/** Response shape of GET /health or GET /readyz on nano/spool ingest or search. */
+export interface ServiceHealthResponse {
+  status: string;
+  ready?: boolean;
+  ingestion_paused?: boolean;
+  pause_reason?: string | null;
+  disk_backpressured?: boolean;
+  disk_emergency_paused?: boolean;
+  wal_cap_exceeded?: boolean;
+  parsers_loaded?: number;
+  hot_reload_gen?: number;
+  storage_unhealthy?: string | null;
+  nano_ocsf?: {
+    segments?: number;
+    total_rows?: number;
+    generation?: number;
+    pressure?: string;
+  };
+}
+
 /** A nano API error surfaced to the user. */
 export class NanoApiError extends Error {
   constructor(

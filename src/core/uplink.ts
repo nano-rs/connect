@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { X509Certificate } from "node:crypto";
+import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { ingestCandidates } from "./endpoints.js";
 import { NanoApiError } from "./types.js";
@@ -9,15 +9,15 @@ import { INGEST_TOKEN_ENV, type MtlsPaths, type SinkTls, type Target, type Trans
  * How a generated collector reaches nano.
  *
  * Two transports, both first-class:
- *   • `native` — Vector-to-Vector protobuf on :6000. Acks + backpressure + disk buffer.
- *     ALWAYS TLS-wrapped: nano's managed listeners terminate TLS there, so a plaintext sink
- *     fails the handshake ("broken pipe") and quietly buffers forever.
- *   • `http`   — NDJSON to nano's `/ingest/`. Authenticated with the ingest token, and the only
- *     transport that works when :6000 isn't reachable from the collector.
+ *   • `native` — Vector v2 gRPC/protobuf on :6000. On `nano/spool`, `:6000` is a built-in
+ *     mandatory-mTLS gRPC front door (zero external Vector sidecar required). Acks + backpressure +
+ *     disk buffer. Always TLS-wrapped.
+ *   • `http`   — HTTP JSON/text to nano's `/ingest` (on `nano/spool` `:18080/ingest` or edge HTTPS
+ *     `/ingest`). Authenticated with the ingest token, and works when :6000 isn't reachable.
  */
 export interface NanoUplink {
   transport: Transport;
-  /** native only — nano's Vector-native listener. */
+  /** native only — nano's Vector-native listener (`:6000`). */
   target: Target;
   /** http only — the resolved ingest endpoint. */
   ingestUrl: string;
@@ -31,7 +31,7 @@ export interface NanoUplink {
    * --mtls-dir is a download folder, and mounting that into a container would expose everything
    * else in it.
    */
-  mtlsSource?: { ca: string; crt: string; key: string };
+  mtlsSource?: { ca?: string; caPem?: string; crt: string; key: string };
   /** Where the bundle was found, so the CLI can say so (it may have been auto-detected). */
   mtlsDir?: string;
 }
@@ -47,10 +47,12 @@ export interface UplinkInputs {
   transport?: string;
   /**
    * Where to look for the mTLS bundle. Defaults to the working directory — the console's
-   * "Download bundle" saves ca.crt / client.crt / client.key, so dropping those three next to
-   * where you run `connect` is all it takes.
+   * "Download bundle" or `nano/spool` Vector mTLS issuer saves `ca.crt` (or `server-ca.crt`),
+   * `client.crt` (or `<sender>.crt`), and `client.key` (or `<sender>.key`).
    */
   mtlsDir?: string;
+  /** Optional server CA PEM fetched live from `GET /api/vector-native/status` on nano/spool. */
+  serverCaPem?: string;
   /** Explicit ingest endpoint, when the saved/probed one isn't right. */
   ingestUrl?: string;
 }
@@ -62,79 +64,166 @@ export function parseTransport(raw: string | undefined, fallback: Transport = "n
   throw new NanoApiError(`Invalid --transport "${raw}" (expected: native | http).`);
 }
 
-/** The three files the console's "Download bundle" saves. */
-const BUNDLE_FILES = { ca: "ca.crt", crt: "client.crt", key: "client.key" } as const;
+/** Standard bundle filenames. */
+const BUNDLE_FILES = { ca: "ca.crt", serverCa: "server-ca.crt", crt: "client.crt", key: "client.key" } as const;
+const RESERVED_CERT_NAMES = new Set(["ca.crt", "server-ca.crt", "client-ca.crt", "server.crt"]);
 
-/** Subject CN of a PEM certificate, e.g. "vector-client@org.nano.rs". */
-function certCommonName(pem: string): string | undefined {
+/** Subject CN of a PEM certificate, e.g. "vector-client@org.nano.rs" or "edge-sender-1". */
+function certCommonName(x509: X509Certificate): string | undefined {
+  return /CN=([^\n,]+)/.exec(x509.subject)?.[1]?.trim();
+}
+
+/**
+ * Validate client certificate and private key PEM contents: parseable, not expired, and public
+ * keys match so mismatched pairs fail at onboarding time instead of buffering forever.
+ */
+export function validateClientCertPair(crtPem: string, keyPem: string, label = "client.crt"): X509Certificate {
+  let cert: X509Certificate;
   try {
-    const subject = new X509Certificate(pem).subject;
-    return /CN=([^\n,]+)/.exec(subject)?.[1]?.trim();
-  } catch {
-    return undefined;
+    cert = new X509Certificate(crtPem);
+  } catch (err) {
+    throw new NanoApiError(
+      `Invalid client certificate ${label}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
+  const notAfter = Date.parse(cert.validTo);
+  if (Number.isFinite(notAfter) && notAfter <= Date.now()) {
+    throw new NanoApiError(
+      `Client certificate ${label} expired on ${cert.validTo}. Renew or mint a new certificate before deploying.`,
+    );
+  }
+  try {
+    const privKey = createPrivateKey(keyPem);
+    const derivedPub = createPublicKey(privKey).export({ type: "spki", format: "der" });
+    const certPub = cert.publicKey.export({ type: "spki", format: "der" });
+    if (!derivedPub.equals(certPub)) {
+      throw new NanoApiError(
+        `Client certificate ${label} and private key do not match. Ensure both files come from the same issuance.`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof NanoApiError) throw err;
+    throw new NanoApiError(
+      `Invalid client private key for ${label}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return cert;
+}
+
+/** Locate client cert/key files in `dir`: exact `client.crt`/`client.key`, else single `<sender>.crt`+`.key` pair. */
+function findClientPair(dir: string): { crt?: string; key?: string } {
+  const exactCrt = join(dir, BUNDLE_FILES.crt);
+  const exactKey = join(dir, BUNDLE_FILES.key);
+  if (existsSync(exactCrt) || existsSync(exactKey)) {
+    return {
+      crt: existsSync(exactCrt) ? exactCrt : undefined,
+      key: existsSync(exactKey) ? exactKey : undefined,
+    };
+  }
+  // Support `nano/spool` per-sender downloads (`<name>.crt` + `<name>.key`) when unambiguous.
+  const entries = readdirSync(dir);
+  const senderCrts = entries.filter((f) => f.endsWith(".crt") && !RESERVED_CERT_NAMES.has(f));
+  if (senderCrts.length === 1) {
+    const stem = senderCrts[0]!.slice(0, -4);
+    const pairKey = join(dir, `${stem}.key`);
+    if (existsSync(pairKey)) {
+      return { crt: join(dir, senderCrts[0]!), key: pairKey };
+    }
+  }
+  return {};
 }
 
 /**
  * Resolve the mTLS bundle from a directory — by default the one you're running in.
  *
- * Exact filenames only, and deliberately so. A download folder routinely holds bundles from
- * SEVERAL deployments (`client.crt`, `client (1).crt`, `client (2).crt` — each a different
- * tenant), and any "pick the newest match" heuristic can pair one tenant's key with another's
- * certificate. So: drop the three files where you're working, or point --mtls-dir at a directory
- * holding exactly one bundle.
- *
- * Returns both the SOURCE paths (to copy into the artifact dir) and the CONFIG paths the
- * generated vector.toml will reference. They differ on purpose — see `mtlsSource`.
+ * Supports both:
+ *   • `nano/spool` per-sender PKI bundles (`ca.crt` or `server-ca.crt` + `client.crt`/`client.key`
+ *     or `<sender>.crt`/`<sender>.key`, plus optional live `serverCaPem` from `/api/vector-native/status`).
+ *   • Legacy SaaS bundles (`ca.crt` + `client.crt` with `CN=…@<host>` + `client.key`, where the
+ *     server presents a public Let's Encrypt cert so `ca_file` stays unset).
  */
 export function resolveMtls(
   explicitDir: string | undefined,
   expectedHost?: string,
-): { source: { ca: string; crt: string; key: string }; config: MtlsPaths; dir: string } | undefined {
+  serverCaPem?: string,
+): { source: { ca?: string; caPem?: string; crt: string; key: string }; config: MtlsPaths; dir: string } | undefined {
   const dir = resolve(explicitDir ?? process.cwd());
   if (!existsSync(dir)) {
     throw new NanoApiError(`--mtls-dir "${dir}" does not exist.`);
   }
-  const ca = join(dir, BUNDLE_FILES.ca);
-  const crt = join(dir, BUNDLE_FILES.crt);
-  const key = join(dir, BUNDLE_FILES.key);
-  const present = [ca, crt, key].filter((p) => existsSync(p));
+  const serverCaPath = join(dir, BUNDLE_FILES.serverCa);
+  const caPath = join(dir, BUNDLE_FILES.ca);
+  const resolvedCa = existsSync(serverCaPath)
+    ? serverCaPath
+    : existsSync(caPath)
+      ? caPath
+      : undefined;
+  const pair = findClientPair(dir);
 
   const hint =
-    `Download it from app.nano.rs → your deployment → Credentials → Vector mTLS → Download ` +
-    `bundle, then put ${BUNDLE_FILES.ca}, ${BUNDLE_FILES.crt} and ${BUNDLE_FILES.key} in "${dir}". ` +
-    `Browsers rename repeat downloads ("client (1).crt") — rename them back, and make sure all ` +
-    `three come from the SAME deployment.`;
+    `Mint or download a Vector mTLS bundle from Settings → Vector mTLS (or POST /api/vector-native/certs), ` +
+    `then place ${BUNDLE_FILES.crt}, ${BUNDLE_FILES.key}, and ${BUNDLE_FILES.ca} (or ${BUNDLE_FILES.serverCa}) in "${dir}".`;
 
-  if (present.length === 0) {
+  const hasAny = Boolean(resolvedCa || pair.crt || pair.key);
+  if (!hasAny) {
     if (explicitDir) throw new NanoApiError(`No mTLS bundle in "${dir}". ${hint}`);
-    return undefined; // no bundle, no client certs — the normal case
+    return undefined;
   }
-  if (present.length < 3) {
-    // A partial bundle is always a mistake; never silently fall back to no client certificate.
-    const missing = [ca, crt, key].filter((p) => !existsSync(p)).map((p) => basename(p));
+  if (!pair.crt || !pair.key) {
+    const missing: string[] = [];
+    if (!pair.crt) missing.push(BUNDLE_FILES.crt);
+    if (!pair.key) missing.push(BUNDLE_FILES.key);
+    if (!resolvedCa && !serverCaPem) missing.push(BUNDLE_FILES.ca);
     throw new NanoApiError(`Incomplete mTLS bundle in "${dir}" — missing ${missing.join(", ")}. ${hint}`);
   }
 
-  // Guard against a bundle from a DIFFERENT deployment: the client cert's CN carries the tenant
-  // hostname, so a mismatch here means these certs would authenticate us as somebody else.
-  const cn = certCommonName(readFileSync(crt, "utf8"));
-  if (expectedHost && cn && !cn.endsWith(`@${expectedHost}`)) {
+  const crtPem = readFileSync(pair.crt, "utf8");
+  const keyPem = readFileSync(pair.key, "utf8");
+  const cert = validateClientCertPair(crtPem, keyPem, basename(pair.crt));
+  const cn = certCommonName(cert);
+
+  // Legacy SaaS bundles encode the tenant hostname in CN (`vector-client@org.nano.rs`); guard
+  // against cross-tenant mixups there. nano/spool per-sender PKI certs carry the sender slug
+  // (`CN=<sender_name>`, no `@`), so never reject those on host mismatch.
+  const isLegacyTenantCert = Boolean(cn && cn.includes("@"));
+  if (expectedHost && isLegacyTenantCert && cn && !cn.endsWith(`@${expectedHost}`)) {
     throw new NanoApiError(
-      `The mTLS bundle in "${dir}" belongs to a different deployment: ${BUNDLE_FILES.crt} is ` +
+      `The mTLS bundle in "${dir}" belongs to a different deployment: ${basename(pair.crt)} is ` +
         `"${cn}", but this collector ships to ${expectedHost}. Use that deployment's bundle.`,
     );
   }
 
+  // Decide whether to emit `ca_file` on the Vector sink:
+  //   • `server-ca.crt` or API-fetched `serverCaPem`: explicitly the server CA → always set `ca_file`.
+  //   • `ca.crt` on a non-legacy (nano/spool) bundle, unless it is a per-sender client CA anchor
+  //     (`CN=nano-vector-client-ca:*`) → set `ca_file`.
+  //   • Legacy SaaS bundle (`CN=…@<host>`): server uses public Let's Encrypt, `ca.crt` is client CA
+  //     → keep `ca_file` unset for backwards compatibility.
+  let useCaFile = false;
+  if (existsSync(serverCaPath) || serverCaPem) {
+    useCaFile = true;
+  } else if (resolvedCa && !isLegacyTenantCert) {
+    try {
+      const caCert = new X509Certificate(readFileSync(resolvedCa, "utf8"));
+      const caCn = certCommonName(caCert) ?? "";
+      useCaFile = !caCn.startsWith("nano-vector-client-ca:");
+    } catch (err) {
+      throw new NanoApiError(
+        `Invalid CA certificate ${basename(resolvedCa)}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   return {
     dir,
-    source: { ca, crt, key },
+    source: {
+      ...(resolvedCa ? { ca: resolvedCa } : {}),
+      ...(!resolvedCa && serverCaPem ? { caPem: serverCaPem } : {}),
+      crt: pair.crt,
+      key: pair.key,
+    },
     config: {
-      // Deliberately NO ca_file. On a sink, `ca_file` is the trust anchor for verifying the
-      // SERVER's certificate — and nano's listener presents a public (Let's Encrypt) cert, so
-      // pinning the nano mTLS CA here fails the handshake with "unable to get local issuer
-      // certificate". The bundle's ca.crt is the SERVER's anchor for verifying clients; we only
-      // ever present client.crt/client.key. Verified against a live tenant.
+      ...(useCaFile ? { caFile: `${MTLS_CONFIG_DIR}/${BUNDLE_FILES.ca}` } : {}),
       crtFile: `${MTLS_CONFIG_DIR}/${BUNDLE_FILES.crt}`,
       keyFile: `${MTLS_CONFIG_DIR}/${BUNDLE_FILES.key}`,
     },
@@ -158,7 +247,10 @@ export function resolveUplink(args: ResolveUplinkArgs): NanoUplink {
   // Client certificates only mean something on the native uplink. Resolving them for HTTP would
   // copy a private key into an artifact that never reads it — and auto-detection means a bundle
   // simply sitting in the working directory would trigger that.
-  const mtls = transport === "native" ? resolveMtls(args.opts.mtlsDir, args.target.host) : undefined;
+  const mtls =
+    transport === "native"
+      ? resolveMtls(args.opts.mtlsDir, args.target.host, args.opts.serverCaPem)
+      : undefined;
   if (transport === "http" && args.opts.mtlsDir) {
     throw new NanoApiError(
       "--mtls-dir applies to --transport native. The HTTP uplink authenticates with the ingest " +
@@ -166,10 +258,6 @@ export function resolveUplink(args: ResolveUplinkArgs): NanoUplink {
     );
   }
 
-  // Prefer the endpoint `connect` actually proved, then an explicit override, then the first probe
-  // candidate. Guessing here is the difference between "logs flow" and a silent 301 into nothing.
-  // ingestCandidates always yields at least the `${baseUrl}/ingest/` entry, but keep the fallback
-  // explicit rather than asserting non-null on an array index.
   const ingestUrl =
     args.opts.ingestUrl ??
     args.savedIngestUrl ??
@@ -178,7 +266,7 @@ export function resolveUplink(args: ResolveUplinkArgs): NanoUplink {
 
   if (transport === "http" && !args.ingestToken) {
     throw new NanoApiError(
-      `--transport http needs the ingest token (${INGEST_TOKEN_ENV}) to authenticate. Run \`connect\` ` +
+      `--transport http needs an ingest token (NANO_INGEST_TOKEN, per-source nit_… token, or ${INGEST_TOKEN_ENV}). Run \`connect\` ` +
         `first so it's saved, or pass --ingest-token.`,
     );
   }
@@ -214,8 +302,11 @@ export function composeUplinkLines(uplink: NanoUplink): { env: string; volumes: 
 /** The bundle files to write into the artifact dir, keyed by their path within it. */
 export function mtlsArtifacts(uplink: NanoUplink): Record<string, string> {
   if (!uplink.mtlsSource) return {};
+  const caContent = uplink.mtlsSource.ca
+    ? readFileSync(uplink.mtlsSource.ca, "utf8")
+    : uplink.mtlsSource.caPem;
   return {
-    "tls/ca.crt": readFileSync(uplink.mtlsSource.ca, "utf8"),
+    ...(caContent ? { "tls/ca.crt": caContent } : {}),
     "tls/client.crt": readFileSync(uplink.mtlsSource.crt, "utf8"),
     "tls/client.key": readFileSync(uplink.mtlsSource.key, "utf8"),
   };

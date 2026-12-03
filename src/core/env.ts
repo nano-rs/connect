@@ -7,12 +7,19 @@ import { join, resolve } from "node:path";
  * for self-hosted users. We only read the few keys we need.
  */
 
-const RELEVANT_KEYS = ["BASE_URL", "VECTOR_AUTH_TOKEN"] as const;
+const RELEVANT_KEYS = [
+  "BASE_URL",
+  "NANO_INGEST_TOKEN",
+  "VECTOR_AUTH_TOKEN",
+  "NANO_INGEST_PUBLIC_BASE_URL",
+  "NANO_OCSF_INGEST_URL",
+] as const;
 
 export interface EnvFile {
   path: string;
   baseUrl?: string;
   ingestToken?: string;
+  ingestBaseUrl?: string;
 }
 
 /** Candidate locations for a nano .env, in priority order. */
@@ -59,7 +66,8 @@ export function findEnvFile(explicit?: string): EnvFile | undefined {
     return {
       path,
       baseUrl: parsed.BASE_URL || undefined,
-      ingestToken: parsed.VECTOR_AUTH_TOKEN || undefined,
+      ingestToken: parsed.NANO_INGEST_TOKEN || parsed.VECTOR_AUTH_TOKEN || undefined,
+      ingestBaseUrl: parsed.NANO_INGEST_PUBLIC_BASE_URL || parsed.NANO_OCSF_INGEST_URL || undefined,
     };
   }
   return undefined;

@@ -104,8 +104,9 @@ export async function runVerify(opts: VerifyOptions): Promise<void> {
           `applies to newly ingested events, so the ${result.generic} generic one(s) likely predate it.`,
       );
     } else if (result.parsed > 0) {
+      const schema = result.ocsfVersion ? ` (OCSF ${result.ocsfVersion})` : "";
       s.stop(
-        pc.green(`${shown} ${source} event(s) searchable in the last ${windowMin}m — normalized ✓`),
+        pc.green(`${shown} ${source} event(s) searchable in the last ${windowMin}m — normalized${schema} ✓`),
       );
     } else {
       // Rows arrived but carry no specific OCSF class (class_uid 0, Base Event) — a correct parse for

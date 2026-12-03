@@ -67,16 +67,30 @@ export async function runAddSource(opts: AddSourceOptions): Promise<void> {
     promptMessage: "Which devices will send syslog? (the rest ship commented-out to enable later)",
   });
 
+  // Fetch server CA PEM from nano/spool when using native mTLS, so private server CAs work out of the box.
+  let serverCaPem: string | undefined;
+  let detectedVectorPort = DEFAULT_VECTOR_PORT;
+  if (client && (opts.transport ?? "native").toLowerCase() === "native") {
+    try {
+      const vn = await client.vectorNativeStatus();
+      if (vn.server_ca_pem) serverCaPem = vn.server_ca_pem;
+      const m = vn.listen_addr ? /:(\d+)$/.exec(vn.listen_addr) : null;
+      if (m) detectedVectorPort = Number(m[1]);
+    } catch {
+      /* optional: older deployments or keys without log_sources:view */
+    }
+  }
+
   // nano's Vector-native target. URL-derived hostname is already sanitized; a raw --vector-host
   // is interpolated into the generated TOML, so validate it can't break out of the string.
   if (opts.vectorHost !== undefined) validateHost(opts.vectorHost, "--vector-host");
   const nanoHost = opts.vectorHost ?? new URL(conn.baseUrl).hostname;
-  const nanoPort = validatePort(Number(opts.vectorPort ?? DEFAULT_VECTOR_PORT), "--vector-port");
+  const nanoPort = validatePort(Number(opts.vectorPort ?? detectedVectorPort), "--vector-port");
 
   const uplink = resolveUplink({
     baseUrl: conn.baseUrl,
     target: { host: nanoHost, port: nanoPort },
-    opts,
+    opts: { ...opts, serverCaPem },
     savedIngestUrl: conn.ingestUrl,
     ingestToken: opts.ingestToken ?? conn.ingestToken,
   });

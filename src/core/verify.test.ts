@@ -110,3 +110,76 @@ test("verifyMarker searches metadata.log_source", async () => {
   assert.equal(r.arrived, true);
   assert.deepEqual(queries, ['metadata.log_source="cisco_asa"']);
 });
+
+// nano/spool OCSF 1.10.0 search row shapes (flat dotted keys as returned by nanosiem-search).
+test("nano/spool OCSF 1.10.0 normalized row reports parsed and metadata.version", () => {
+  const row = {
+    class_uid: 6003,
+    class_name: "API Activity",
+    category_uid: 6,
+    source_type: "audit",
+    "metadata.log_source": "audit",
+    "metadata.version": "1.10.0",
+  };
+  const classified = classifyRow(row);
+  assert.equal(classified.state, "parsed");
+  assert.equal(classified.ocsfVersion, "1.10.0");
+});
+
+test("nano/spool quarantined row (class_uid 0 + unmapped._fingerprint) counts as generic", () => {
+  const dotted = {
+    class_uid: 0,
+    source_type: "custom_feed",
+    "metadata.log_source": "custom_feed",
+    "metadata.version": "1.10.0",
+    "unmapped._fingerprint": "fp-abc123",
+  };
+  assert.equal(classifyRow(dotted).state, "generic");
+  assert.equal(classifyRow(dotted).ocsfVersion, "1.10.0");
+
+  const nested = {
+    class_uid: 0,
+    metadata: { version: "1.10.0", log_source: "custom_feed" },
+    unmapped: { _fingerprint: "fp-abc123" },
+  };
+  assert.equal(classifyRow(nested).state, "generic");
+});
+
+test("nano/spool VRL / pipeline failure (unmapped._vrl_error) counts as failed before generic", () => {
+  const dotted = {
+    class_uid: 0,
+    "metadata.version": "1.10.0",
+    "unmapped._fingerprint": "pipefail:1234",
+    "unmapped._vrl_error": "vrl_runtime_error",
+  };
+  assert.deepEqual(classifyRow(dotted), {
+    state: "failed",
+    error: "vrl_runtime_error",
+    ocsfVersion: "1.10.0",
+  });
+
+  const nested = {
+    class_uid: 0,
+    unmapped: { _fingerprint: "fp-1", _vrl_error: "parse_json failed" },
+  };
+  assert.deepEqual(classifyRow(nested), {
+    state: "failed",
+    error: "parse_json failed",
+  });
+});
+
+test("countRecent preserves OCSF 1.10.0 version and tallies nano/spool rows", async () => {
+  const queries: string[] = [];
+  const rows = [
+    { class_uid: 6003, "metadata.log_source": "audit", "metadata.version": "1.10.0", source_type: "audit" },
+    { class_uid: 0, "metadata.version": "1.10.0", "unmapped._fingerprint": "fp-1" },
+    { class_uid: 0, "metadata.version": "1.10.0", "unmapped._fingerprint": "fp-2", "unmapped._vrl_error": "bad field" },
+  ];
+  const r = await countRecent(fakeClient(rows, queries), "audit");
+  assert.equal(r.count, 3);
+  assert.equal(r.parsed, 1);
+  assert.equal(r.generic, 1);
+  assert.equal(r.parseFailed, 1);
+  assert.equal(r.parseError, "bad field");
+  assert.equal(r.ocsfVersion, "1.10.0");
+});
