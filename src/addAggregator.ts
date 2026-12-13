@@ -65,15 +65,28 @@ export async function runAddAggregator(opts: AddAggregatorOptions): Promise<void
     promptMessage: "Any syslog devices to listen for here too? (optional — the rest ship commented-out)",
   });
 
+  let serverCaPem: string | undefined;
+  let detectedNanoPort = DEFAULT_NANO_PORT;
+  if (client && (opts.transport ?? "native").toLowerCase() === "native") {
+    try {
+      const vn = await client.vectorNativeStatus();
+      if (vn.server_ca_pem) serverCaPem = vn.server_ca_pem;
+      const m = vn.listen_addr ? /:(\d+)$/.exec(vn.listen_addr) : null;
+      if (m) detectedNanoPort = Number(m[1]);
+    } catch {
+      /* optional */
+    }
+  }
+
   if (opts.vectorHost !== undefined) validateHost(opts.vectorHost, "--vector-host");
   const nanoHost = opts.vectorHost ?? new URL(conn.baseUrl).hostname;
-  const nanoPort = validatePort(Number(opts.vectorPort ?? DEFAULT_NANO_PORT), "--vector-port");
+  const nanoPort = validatePort(Number(opts.vectorPort ?? detectedNanoPort), "--vector-port");
   const agentPort = validatePort(Number(opts.agentPort ?? DEFAULT_AGENT_PORT), "--agent-port");
 
   const uplink = resolveUplink({
     baseUrl: conn.baseUrl,
     target: { host: nanoHost, port: nanoPort },
-    opts,
+    opts: { ...opts, serverCaPem },
     savedIngestUrl: conn.ingestUrl,
     ingestToken: opts.ingestToken ?? conn.ingestToken,
   });

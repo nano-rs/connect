@@ -82,7 +82,7 @@ export interface VectorSinkOpts {
   tls: SinkTls;
 }
 
-/** The Vector-native sink block (protobuf + disk buffer), shared by agents and aggregators. */
+/** The Vector-native v2 sink block (gRPC/protobuf + disk buffer), shared by agents and aggregators. */
 export function vectorSink(o: VectorSinkOpts): string {
   const inputs = o.inputs.map((i) => `"${i}"`).join(", ");
   const maxSize = Math.max(o.bufferBytes, MIN_DISK_BUFFER_BYTES);
@@ -90,6 +90,7 @@ export function vectorSink(o: VectorSinkOpts): string {
 type = "vector"
 inputs = [${inputs}]
 address = "${formatAddress(o.target.host, o.target.port)}"
+version = "2"
 acknowledgements.enabled = ${o.acknowledgements}${tlsSection(o.name, o.tls)}
 
 [sinks.${o.name}.buffer]

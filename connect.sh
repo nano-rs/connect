@@ -4,7 +4,7 @@
 set +x
 set -euo pipefail
 umask 077
-VERSION=0.5.1
+VERSION=0.6.0
 VECTOR_IMAGE='timberio/vector:0.59.0-alpine@sha256:0e36bc2a290039e9b6a5e92f04bd2f133223506f72d09682c1df16c015172b7a'
 fail() { printf 'connect: %s\n' "$*" >&2; exit 1; }
 note() { if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then printf '\033[36m%s\033[0m\n' "$*"; else printf '%s\n' "$*"; fi; }
@@ -118,8 +118,19 @@ quote() {
 q() { printf '%s' "$1" | quote; }
 get() { printf '%s' "$2" | field "$1"; }
 safe_id() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || fail 'Invalid source identifier'; }
+host_check() { [ -n "$1" ] && [[ "$1" != *[!A-Za-z0-9._:\[\]-]* ]] || fail 'Invalid host'; }
 port_check() {
   if ! [[ "$1" =~ ^[0-9]{1,5}$ ]] || [ "$1" -le 0 ] || [ "$1" -gt 65535 ]; then fail 'Invalid port'; fi
+}
+semver_valid() {
+  [[ "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+}
+is_nanospool_version() {
+  local v=${1#v} core major minor
+  semver_valid "$v" || return 1
+  core=${v%%[-+]*}
+  major=${core%%.*}; minor=${core#*.}; minor=${minor%%.*}
+  [ "$((10#$major))" -gt 2 ] || { [ "$((10#$major))" -eq 2 ] && [ "$((10#$minor))" -ge 5 ]; }
 }
 url_check() {
   case "$1" in http://*|https://*) ;; *) fail 'URL must use http:// or https://' ;; esac
@@ -171,6 +182,30 @@ request() {
     --output "$WORK/response" --write-out '%{http_code}' "$endpoint" 2> "$WORK/curl-error") || fail 'Request failed (network or TLS); response details withheld'
   RESPONSE=$(cat "$WORK/response")
   case "$HTTP_CODE" in 2??) return 0 ;; *) return 1 ;; esac
+}
+# Non-fatal HTTP probe for health/preflight checks; sets HTTP_CODE (000 on network error) and RESPONSE.
+probe_http() {
+  local method=$1 endpoint=$2 body=${3:-} auth=${4:-none} header
+  url_check "$endpoint"
+  header=$WORK/probe-headers
+  : > "$header"
+  case "$auth" in
+    api) [ -z "$API_KEY" ] || printf 'X-API-Key: %s\n' "$API_KEY" >> "$header" ;;
+    ingest) [ -z "$TOKEN" ] || printf 'Authorization: Bearer %s\n' "$TOKEN" >> "$header" ;;
+  esac
+  printf 'Content-Type: application/json\n' >> "$header"
+  printf '%s' "$body" > "$WORK/probe-body"
+  : > "$WORK/probe-response"
+  if HTTP_CODE=$(curl --silent --show-error --connect-timeout 5 --max-time 10 --proto '=http,https' \
+    --request "$method" --header "@$header" --data-binary "@$WORK/probe-body" \
+    --output "$WORK/probe-response" --write-out '%{http_code}' "$endpoint" 2> "$WORK/probe-error"); then
+    RESPONSE=$(cat "$WORK/probe-response")
+    case "$HTTP_CODE" in 2??) return 0 ;; *) return 1 ;; esac
+  else
+    HTTP_CODE=000
+    RESPONSE=
+    return 1
+  fi
 }
 api() {
   request "$1" "$URL/api/$2" "${3:-}" && return 0
@@ -230,8 +265,12 @@ profile() {
   if [ -f "$STATE/url" ]; then [ "$(cat "$STATE/url")" = "$URL" ] || fail 'Instance identity collision'; fi
   printf '%s' "$URL" | atomic "$STATE/url"
   [ -n "$API_KEY" ] || { [ ! -f "$STATE/api-key" ] || API_KEY=$(cat "$STATE/api-key"); }
-  require_key
-  printf '%s' "$API_KEY" | atomic "$STATE/api-key"
+  if [ "$COMMAND" = health ] && [ -z "$API_KEY" ] && [ -z "$EMAIL" ]; then
+    : # Public health probes can run without an API key; authenticated checks are skipped.
+  else
+    require_key
+    printf '%s' "$API_KEY" | atomic "$STATE/api-key"
+  fi
   printf '%s' "$URL" | atomic "$CONFIG/current"
   [ -n "$SEARCH_URL" ] || { [ ! -f "$STATE/search-url" ] || SEARCH_URL=$(cat "$STATE/search-url"); }
   [ -n "$SEARCH_URL" ] || SEARCH_URL=$URL/api/search
@@ -252,63 +291,141 @@ profile() {
   elif [ -f "$STATE/ingest-base" ]; then INGEST_BASE=$(cat "$STATE/ingest-base")
   fi
 }
-# scheme://authority of a checked URL, and the authority's host without port.
+# scheme://authority of a checked URL, the authority's host without port, and optional explicit port.
 origin_of() { local rest=${1#*://}; printf '%s://%s' "${1%%://*}" "${rest%%/*}" | tr '[:upper:]' '[:lower:]'; }
 host_of() {
   local authority=${1#*://}; authority=${authority%%/*}
   case "$authority" in \[*) authority=${authority%%]*}]; ;; *) authority=${authority%%:*} ;; esac
   printf '%s' "$authority" | tr '[:upper:]' '[:lower:]'
 }
-# Ingest destination. Enterprise deployments (self-hosted enterprise, k8s,
-# BYOC, Civo) serve ingest from a dedicated frontend on its own hostname; open
-# core serves /ingest on the app host. Precedence: --ingest-url (exact, per
-# transport) > --ingest-base (origin) > the instance's configured ingest base
-# (GET /api/log-sources/ingest-endpoint) > the app host, only when the instance
-# reports no dedicated base. Events never go to the app host while a dedicated
-# ingest base is configured.
+port_of() {
+  local authority=${1#*://}; authority=${authority%%/*}
+  case "$authority" in
+    \[*\]:*) printf '%s' "${authority##*:}" ;;
+    \[*\]) ;;
+    *:*) printf '%s' "${authority##*:}" ;;
+  esac
+}
+is_loopback_host() {
+  case "$1" in localhost|127.*|\[::1\]|::1|0.0.0.0) return 0 ;; *) return 1 ;; esac
+}
+# Return 0 iff origin/readyz responds 200 or 503 with nano/spool JSON containing boolean "ready".
+probe_nanospool_readyz() {
+  local origin=$1 r_ready=''
+  probe_http GET "$origin/readyz" '' none || :
+  if [ "$HTTP_CODE" = 200 ] || [ "$HTTP_CODE" = 503 ]; then
+    r_ready=$(get ready "$RESPONSE" || :)
+    if [ "$r_ready" = true ] || [ "$r_ready" = false ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+# Ingest destination. Supports both nano/spool (single-VM :18080 direct ingest or edge HTTPS
+# serving /ingest, /services/collector/event, /otlp/v1/*, /health, /readyz) and ClickHouse
+# (enterprise dedicated frontend or open-core app host + :8088 HEC). Precedence:
+# --ingest-url (exact, per transport) > --ingest-base (origin) > the instance's configured
+# ingest base (GET /api/log-sources/ingest-endpoint) > the app host, only when no dedicated
+# base is reported. Events never go to the app host while a dedicated ingest base is configured.
 resolve_ingest() {
   local app edition='' configured='' base='' hec='' discovered=0 dedicated='' from=''
+  local hec_port='' base_port='' from_port='' endpoint_delivery=''
+  SERVER_VERSION=''; SERVER_EDITION=''
   app=$(origin_of "$URL")
-  if request GET "$URL/api/capabilities"; then edition=$(get edition "$RESPONSE" || :); fi
-  if request GET "$URL/api/log-sources/ingest-endpoint"; then
-    discovered=1
-    configured=$(get configured "$RESPONSE" || :); base=$(get base_url "$RESPONSE" || :)
-    hec=$(get hec_url "$RESPONSE" || :)
-    [ -z "$base" ] || url_check "$base"; [ -z "$hec" ] || url_check "$hec"
-    if [ "$configured" = true ] && [ -n "$base" ] && [ "$(origin_of "$base")" != "$app" ]; then dedicated=$(origin_of "$base"); fi
-  elif [ "$HTTP_CODE" != 403 ] && [ "$HTTP_CODE" != 404 ]; then
-    fail "Ingest endpoint discovery failed (HTTP $HTTP_CODE)"
+  if request GET "$URL/api/capabilities"; then
+    edition=$(get edition "$RESPONSE" || :)
+    SERVER_EDITION=$edition
+    SERVER_VERSION=$(get version "$RESPONSE" || :)
+  fi
+  if [ -n "$API_KEY" ]; then
+    if request GET "$URL/api/log-sources/ingest-endpoint"; then
+      discovered=1
+      configured=$(get configured "$RESPONSE" || :); base=$(get base_url "$RESPONSE" || :)
+      hec=$(get hec_url "$RESPONSE" || :); endpoint_delivery=$(get token_delivery "$RESPONSE" || :)
+      [ -z "$base" ] || url_check "$base"; [ -z "$hec" ] || url_check "$hec"
+      if [ "$configured" = true ] && [ -n "$base" ] && [ "$(origin_of "$base")" != "$app" ]; then dedicated=$(origin_of "$base"); fi
+    elif [ "$HTTP_CODE" != 403 ] && [ "$HTTP_CODE" != 404 ]; then
+      fail "Ingest endpoint discovery failed (HTTP $HTTP_CODE)"
+    fi
   fi
   if [ -z "$INGEST_URL" ]; then
+    hec_port=$(port_of "$hec"); base_port=$(port_of "$base")
     if [ -n "$INGEST_BASE" ]; then from=$INGEST_BASE
     elif [ -n "$dedicated" ]; then from=$dedicated; note "Dedicated ingest frontend: $dedicated"
-    elif [ "$discovered" = 0 ] && [ "$edition" != open ]; then
+    elif [ "$discovered" = 0 ] && [ "$edition" != open ] && [ -n "$API_KEY" ]; then
       fail 'Cannot read the ingest endpoint (GET /api/log-sources/ingest-endpoint needs log_sources:view). Enterprise deployments ingest on a dedicated host: pass --ingest-base https://ingest.<domain> (or --ingest-url)'
     else
       from=$app
-      [ "$edition" != enterprise ] || note 'Enterprise instance reports no dedicated ingest base (NANO_INGEST_PUBLIC_BASE_URL); using the app host. Pass --ingest-base to use your ingest frontend'
+      # Resilient nano/spool fallback: when connected to a nano/spool version (>= 2.5.0-rc.1)
+      # and /api/log-sources/ingest-endpoint advertises base_url == app with hec_port == 8088
+      # while base_url/readyz does not return nano/spool JSON, probe <host>:18080/readyz first.
+      if is_nanospool_version "$SERVER_VERSION"; then
+        local same_app=0
+        if [ "$discovered" = 0 ]; then
+          same_app=1
+        elif [ -n "$base" ] && [ "$hec_port" = 8088 ]; then
+          if [ "$(origin_of "$base")" = "$app" ]; then
+            same_app=1
+          elif [ "$configured" != true ] && is_loopback_host "$(host_of "$base")" && is_loopback_host "$(host_of "$app")" && [ "$base_port" = "$(port_of "$app")" ]; then
+            same_app=1
+          fi
+        fi
+        if [ "$same_app" = 1 ]; then
+          local spool_fallback
+          spool_fallback="${app%%://*}://$(host_of "$app"):18080"
+          if [ "$spool_fallback" != "$app" ] && ! probe_nanospool_readyz "$app" && probe_nanospool_readyz "$spool_fallback"; then
+            from=$spool_fallback; base=$spool_fallback; hec=$spool_fallback
+            hec_port=18080; base_port=18080
+            note "Detected nano/spool direct ingest: $spool_fallback"
+          fi
+        fi
+      fi
+      if [ "$from" = "$app" ] && [ "$edition" = enterprise ]; then
+        note 'Enterprise instance reports no dedicated ingest base (NANO_INGEST_PUBLIC_BASE_URL); using the app host. Pass --ingest-base to use your ingest frontend'
+      fi
     fi
+    from_port=$(port_of "$from")
     case "$TRANSPORT" in
       http) INGEST_URL=$from/ingest ;;
       otlp) INGEST_URL=$from/otlp ;;
       hec)
-        if [ -n "$hec" ] && [ "$from" = "$(origin_of "$base")" ]; then INGEST_URL=$hec
+        if [ -n "$hec" ] && [ -n "$base" ] && [ "$from" = "$(origin_of "$base")" ]; then
+          INGEST_URL=$hec
+        elif [ -n "$hec" ] && [ -n "$hec_port" ] && [ "$hec_port" != "$base_port" ]; then
+          # Separate HEC listener port (e.g. ClickHouse :8088/:18088), on the chosen ingest host.
+          INGEST_URL=${hec%%://*}://$(host_of "$from"):$hec_port
+        elif [ -n "$from_port" ]; then
+          # nano/spool serves HTTP, HEC, and OTLP on the same ingest origin (e.g. :18080).
+          INGEST_URL=$from
         elif [ -n "$hec" ]; then
-          # Same HEC listener scheme/port, on the chosen ingest host.
-          INGEST_URL=${hec%%://*}://$(host_of "$from"):${hec##*:}
-        else INGEST_URL=${from%%://*}://$(host_of "$from"):8088
+          if [ -n "$hec_port" ]; then INGEST_URL=${hec%%://*}://$(host_of "$from"):$hec_port
+          else INGEST_URL=${hec%%://*}://$(host_of "$from")
+          fi
+        elif [ "$endpoint_delivery" = http ] || is_nanospool_version "$SERVER_VERSION"; then
+          INGEST_URL=$from
+        else
+          INGEST_URL=${from%%://*}://$(host_of "$from"):8088
         fi ;;
+      native|syslog) INGEST_URL=$from ;;
     esac
   fi
   INGEST_URL=${INGEST_URL%/}; url_check "$INGEST_URL"
+  INGEST_ORIGIN=$(origin_of "${from:-$INGEST_URL}")
+  if [ "$TRANSPORT" = hec ]; then HEC_ORIGIN=$(origin_of "$INGEST_URL")
+  elif [ -n "$INGEST_BASE" ] && [ -n "$hec" ] && [ "$(port_of "$hec")" = "$(port_of "$base")" ]; then HEC_ORIGIN=$INGEST_ORIGIN
+  elif [ -n "$hec" ]; then HEC_ORIGIN=$(origin_of "$hec")
+  else HEC_ORIGIN=$INGEST_ORIGIN
+  fi
   if [ -n "$dedicated" ]; then
-    if [ "$(host_of "$dedicated")" != "$(host_of "$app")" ]; then
-      [ "$(host_of "$INGEST_URL")" != "$(host_of "$app")" ] || fail "This instance ingests through a dedicated frontend ($dedicated); refusing to send events to the app host. Drop the app-host --ingest-url/--ingest-base"
+    local ded_host app_host
+    ded_host=$(host_of "$dedicated"); app_host=$(host_of "$app")
+    if [ "$ded_host" != "$app_host" ] && ! { is_loopback_host "$ded_host" && is_loopback_host "$app_host"; }; then
+      [ "$(host_of "$INGEST_URL")" != "$app_host" ] || fail "This instance ingests through a dedicated frontend ($dedicated); refusing to send events to the app host. Drop the app-host --ingest-url/--ingest-base"
     else
       [ "$(origin_of "$INGEST_URL")" != "$app" ] || fail "This instance ingests through a dedicated frontend ($dedicated); refusing to send events to the app origin"
     fi
   fi
-  note "Ingest ($TRANSPORT): $INGEST_URL"
+  case "$TRANSPORT" in hec|http|otlp) note "Ingest ($TRANSPORT): $INGEST_URL" ;; esac
 }
 catalog() {
   printf '%s\n' 'cisco_asa 5514 udp' 'palo_alto 5515 tcp' 'fortinet 5516 udp' 'cisco_ios 5517 udp' 'juniper_srx 5518 udp' 'sonicwall 5519 udp' 'pfsense 5520 udp' 'linux_syslog 5521 udp' 'f5_bigip 5522 tcp'
@@ -329,7 +446,186 @@ load_tokens() {
   DELIVERY=$(get delivery "$LISTING" || :)
 }
 require_delivery() {
-  [ "$DELIVERY" != none ] || fail 'Ingest token delivery to Vector is not configured on this deployment (NANO_INGEST_TOKENS_DELIVERY); no token can be issued or bound'
+  [ "$DELIVERY" != none ] || fail 'Ingest token delivery is not configured on this deployment (NANO_INGEST_TOKENS_DELIVERY or NANO_OCSF_INGEST_URL); no token can be issued or bound'
+}
+# Query nano/spool's native Vector v2 (:6000) mTLS listener status (zero external Vector sidecar).
+discover_vector_native() {
+  VN_SUPPORTED=0; VN_ENABLED=''; VN_LISTEN_ADDR=''; VN_CLIENT_CA_COUNT=0
+  VN_SERVER_NOT_AFTER=''; VN_NODES_ENABLED=0; VN_NODES_TOTAL=0; VN_SERVER_CA_PEM=''
+  [ -n "$API_KEY" ] || return 0
+  if probe_http GET "$URL/api/vector-native/status" '' api; then
+    VN_SUPPORTED=1
+    VN_ENABLED=$(get enabled "$RESPONSE" || :)
+    VN_LISTEN_ADDR=$(get listen_addr "$RESPONSE" || :)
+    VN_CLIENT_CA_COUNT=$(get client_ca_count "$RESPONSE" || printf '0')
+    VN_SERVER_NOT_AFTER=$(get server_not_after "$RESPONSE" || :)
+    VN_NODES_ENABLED=$(get ingest_nodes_enabled "$RESPONSE" || printf '0')
+    VN_NODES_TOTAL=$(get ingest_nodes_total "$RESPONSE" || printf '0')
+    VN_SERVER_CA_PEM=$(get server_ca_pem "$RESPONSE" || :)
+    if [ -z "$VECTOR_PORT" ] && [ -n "$VN_LISTEN_ADDR" ]; then
+      local lp=${VN_LISTEN_ADDR##*:}
+      if [[ "$lp" =~ ^[0-9]{1,5}$ ]] && [ "$lp" -gt 0 ] && [ "$lp" -le 65535 ]; then
+        VECTOR_PORT=$lp
+      fi
+    fi
+  fi
+}
+# Parse an X.509 certificate's notBefore timestamp into a comparable 14-digit UTC string (YYYYMMDDHHMMSS).
+x509_not_before_utc() {
+  local raw
+  raw=$(openssl x509 -in "$1" -noout -startdate 2>/dev/null) || return 1
+  raw=${raw#notBefore=}
+  printf '%s\n' "$raw" | LC_ALL=C awk '
+    BEGIN {
+      m["Jan"]=1; m["Feb"]=2; m["Mar"]=3; m["Apr"]=4; m["May"]=5; m["Jun"]=6
+      m["Jul"]=7; m["Aug"]=8; m["Sep"]=9; m["Oct"]=10; m["Nov"]=11; m["Dec"]=12
+    }
+    NF == 5 && ($5 == "GMT" || $5 == "UTC") && ($1 in m) {
+      if (split($3, t, ":") == 3) {
+        printf "%04d%02d%02d%02d%02d%02d\n", $4+0, m[$1], $2+0, t[1]+0, t[2]+0, t[3]+0
+        ok = 1
+      }
+    }
+    END { exit !ok }
+  '
+}
+# Validate and resolve an mTLS client bundle for nano/spool Vector Native v2 (:6000).
+# Mandatory mTLS (zero plaintext mode): fails closed if client cert/key are missing, not yet valid, expired, or mismatched.
+resolve_mtls_bundle() {
+  MTLS_CRT=''; MTLS_KEY=''; MTLS_CA=''; MTLS_USE_CA=0
+  [ -n "$MTLS_DIR" ] || fail 'Vector Native v2 (:6000) requires mandatory mTLS; pass --mtls-dir <dir> containing client.crt, client.key, and ca.crt/server-ca.crt (or use --transport hec|http)'
+  [ -d "$MTLS_DIR" ] || fail "Missing --mtls-dir: $MTLS_DIR"
+  if [ -f "$MTLS_DIR/client.crt" ] || [ -f "$MTLS_DIR/client.key" ]; then
+    [ -f "$MTLS_DIR/client.crt" ] || fail "Incomplete mTLS bundle in $MTLS_DIR: missing client.crt"
+    [ -f "$MTLS_DIR/client.key" ] || fail "Incomplete mTLS bundle in $MTLS_DIR: missing client.key"
+    MTLS_CRT=$MTLS_DIR/client.crt; MTLS_KEY=$MTLS_DIR/client.key
+  else
+    # Support nano/spool per-sender downloads (<sender>.crt + <sender>.key) when unambiguous.
+    local f base cand='' count=0
+    for f in "$MTLS_DIR"/*.crt; do
+      [ -f "$f" ] || continue
+      base=$(basename "$f")
+      case "$base" in ca.crt|server-ca.crt|client-ca.crt|server.crt) continue ;; esac
+      cand=$f; count=$((count + 1))
+    done
+    if [ "$count" -eq 1 ]; then
+      local stem=${cand%.crt}
+      [ -f "$stem.key" ] || fail "Incomplete mTLS bundle in $MTLS_DIR: missing $(basename "$stem.key")"
+      MTLS_CRT=$cand; MTLS_KEY=$stem.key
+    else
+      fail "No unambiguous client certificate pair found in $MTLS_DIR (expected client.crt + client.key or a single <sender>.crt + <sender>.key)"
+    fi
+  fi
+  local has_openssl=0 is_legacy_tenant=0
+  if command -v openssl >/dev/null 2>&1; then
+    has_openssl=1
+    openssl x509 -in "$MTLS_CRT" -noout >/dev/null 2>&1 || fail "Invalid X.509 client certificate: $MTLS_CRT"
+    local nb_utc='' now_utc=''
+    if nb_utc=$(x509_not_before_utc "$MTLS_CRT"); then
+      now_utc=$(date -u '+%Y%m%d%H%M%S')
+      if [[ "$nb_utc" > "$now_utc" ]]; then
+        fail "Client certificate is not yet valid (check host clock skew): $MTLS_CRT"
+      fi
+    fi
+    openssl x509 -in "$MTLS_CRT" -noout -checkend 0 >/dev/null 2>&1 || fail "Client certificate is expired: $MTLS_CRT"
+    local cert_pub key_pub cert_subj
+    cert_pub=$(openssl x509 -in "$MTLS_CRT" -pubkey -noout 2>/dev/null) || fail "Cannot read client certificate public key: $MTLS_CRT"
+    key_pub=$(openssl pkey -in "$MTLS_KEY" -pubout 2>/dev/null) || fail "Invalid client private key: $MTLS_KEY"
+    [ "$cert_pub" = "$key_pub" ] || fail 'Client certificate and private key do not match'
+    cert_subj=$(openssl x509 -in "$MTLS_CRT" -noout -subject 2>/dev/null || :)
+    case "$cert_subj" in *@*) is_legacy_tenant=1 ;; esac
+  fi
+  # Resolve server CA in strict priority:
+  #   server-ca.crt > non-client-CA ca.crt > live API VN_SERVER_CA_PEM > none (system CAs).
+  # Never let a client-CA ca.crt shadow VN_SERVER_CA_PEM or get written to tls/ca.crt.
+  if [ -f "$MTLS_DIR/server-ca.crt" ]; then
+    if [ "$has_openssl" = 1 ]; then
+      openssl x509 -in "$MTLS_DIR/server-ca.crt" -noout >/dev/null 2>&1 || fail "Invalid CA certificate: $MTLS_DIR/server-ca.crt"
+    fi
+    MTLS_CA=$MTLS_DIR/server-ca.crt; MTLS_USE_CA=1
+  elif [ -f "$MTLS_DIR/ca.crt" ]; then
+    if [ "$has_openssl" = 1 ]; then
+      openssl x509 -in "$MTLS_DIR/ca.crt" -noout >/dev/null 2>&1 || fail "Invalid CA certificate: $MTLS_DIR/ca.crt"
+      local ca_subj
+      ca_subj=$(openssl x509 -in "$MTLS_DIR/ca.crt" -noout -subject 2>/dev/null || :)
+      if [ "$is_legacy_tenant" = 0 ]; then
+        case "$ca_subj" in
+          *nano-vector-client-ca:*) ;; # Per-sender client CA; skip as server CA
+          *) MTLS_CA=$MTLS_DIR/ca.crt; MTLS_USE_CA=1 ;;
+        esac
+      fi
+    else
+      MTLS_CA=$MTLS_DIR/ca.crt; MTLS_USE_CA=1
+    fi
+  fi
+  if [ "$MTLS_USE_CA" = 0 ] && [ -n "${VN_SERVER_CA_PEM:-}" ]; then
+    printf '%s\n' "$VN_SERVER_CA_PEM" | atomic "$WORK/server-ca.crt"
+    if [ "$has_openssl" = 1 ]; then
+      openssl x509 -in "$WORK/server-ca.crt" -noout >/dev/null 2>&1 || fail 'Invalid server CA certificate from API'
+    fi
+    MTLS_CA=$WORK/server-ca.crt; MTLS_USE_CA=1
+  fi
+}
+# Format host:port, bracketing bare IPv6 literals.
+format_host_port() {
+  local h=$1 p=$2
+  case "$h" in \[*\]) printf '%s:%s' "$h" "$p" ;; *:*) printf '[%s]:%s' "$h" "$p" ;; *) printf '%s:%s' "$h" "$p" ;; esac
+}
+# Probe nano/spool Vector Native v2 (:6000) gRPC HealthCheck over HTTP/2 mTLS.
+# Sets GRPC_PROBE_STATE to: serving | rejected | server-ca-error | unreachable | not-serving
+probe_vector_native_grpc() {
+  local host=$1 port=$2 mode=$3 addr url hdrs body err code hex rc=0
+  addr=$(format_host_port "$host" "$port")
+  url="https://$addr/vector.Vector/HealthCheck"
+  hdrs=$WORK/grpc-req-headers; body=$WORK/grpc-body; err=$WORK/grpc-err
+  printf 'Content-Type: application/grpc\nTE: trailers\n' > "$hdrs"
+  # 5-byte empty gRPC frame (compressed=0, length=0) for vector.HealthCheckRequest {}
+  printf '\000\000\000\000\000' > "$WORK/grpc-empty"
+  : > "$WORK/grpc-resp-headers"; : > "$body"; : > "$err"
+  local curl_args
+  curl_args=(--silent --show-error --http2 --connect-timeout 5 --max-time 8 --proto '=https' \
+    --request POST --header "@$hdrs" --data-binary "@$WORK/grpc-empty" \
+    --dump-header "$WORK/grpc-resp-headers" --output "$body" --write-out '%{http_code}')
+  if [ "$mode" = anon ]; then
+    if [ "${MTLS_USE_CA:-0}" = 1 ] && [ -n "${MTLS_CA:-}" ]; then curl_args+=(--cacert "$MTLS_CA")
+    else curl_args+=(--insecure)
+    fi
+  else
+    # Authenticated mTLS: NEVER pass --insecure. When no custom server CA is configured,
+    # omit both --cacert and --insecure so curl verifies the server against system CAs.
+    if [ "${MTLS_USE_CA:-0}" = 1 ] && [ -n "${MTLS_CA:-}" ]; then curl_args+=(--cacert "$MTLS_CA"); fi
+    curl_args+=(--cert "$MTLS_CRT" --key "$MTLS_KEY")
+  fi
+  if code=$(curl "${curl_args[@]}" "$url" 2> "$err"); then rc=0; else rc=$?; fi
+  if [ "$rc" = 0 ] && [ "$code" = 200 ]; then
+    hex=$(od -An -tx1 "$body" | tr -d ' \n')
+    if grep -qi '^grpc-status:[[:space:]]*0' "$WORK/grpc-resp-headers" || [ "$hex" = 00000000020801 ]; then
+      GRPC_PROBE_STATE=serving; return 0
+    fi
+    GRPC_PROBE_STATE=not-serving; return 1
+  fi
+  local msg
+  msg=$(cat "$err" 2>/dev/null || :)
+  case "$rc" in
+    51|60|77) GRPC_PROBE_STATE=server-ca-error ;;
+    35|56|58) GRPC_PROBE_STATE=rejected ;;
+    7|28|6) GRPC_PROBE_STATE=unreachable ;;
+    *)
+      if printf '%s' "$msg" | grep -Eqi 'certificate|alert|handshake|ssl|tls'; then
+        GRPC_PROBE_STATE=rejected
+      else
+        GRPC_PROBE_STATE=unreachable
+      fi ;;
+  esac
+  return 1
+}
+probe_tcp() {
+  local host=$1 port=$2
+  if command -v nc >/dev/null 2>&1; then
+    nc -z -w 3 "$host" "$port" >/dev/null 2>&1
+    return $?
+  fi
+  (exec 3<>"/dev/tcp/$host/$port") >/dev/null 2>&1
 }
 source_id() {
   local row route enabled found=
@@ -640,6 +936,12 @@ render_sink() {
   # The edge /ingest source splits newline-delimited bodies and keeps each
   # text/plain line as the original message; HEC carries it as the event string.
   if [ "$TRANSPORT" = hec ]; then
+    local indexer_ack=true
+    if is_nanospool_version "$SERVER_VERSION" || [ "$(port_of "$INGEST_URL")" = 18080 ]; then
+      # nano/spool does not implement Splunk HEC /services/collector/ack;
+      # enabling indexer_acknowledgements causes Vector to loop on 404 ack polls.
+      indexer_ack=false
+    fi
     cat <<EOF
 [sinks.nano_$st]
 type = "splunk_hec_logs"
@@ -651,7 +953,7 @@ host_key = "src_host"
 encoding.codec = "text"
 compression = "gzip"
 acknowledgements.enabled = true
-acknowledgements.indexer_acknowledgements_enabled = true
+acknowledgements.indexer_acknowledgements_enabled = $indexer_ack
 EOF
   else
     cat <<EOF
@@ -752,10 +1054,43 @@ source = '''
 EOF
   fi
 }
+render_native_sink() {
+  local inputs=$1 acks=$2 addr tls_dir=/etc/vector/tls
+  [ "$OS" != windows ] || tls_dir=C:/ProgramData/Vector/tls
+  addr=$(format_host_port "$VECTOR_HOST" "$VECTOR_PORT")
+  cat <<EOF
+[sinks.nano_vector]
+type = "vector"
+inputs = [$inputs]
+address = $(q "$addr")
+version = "2"
+acknowledgements.enabled = $acks
+[sinks.nano_vector.tls]
+enabled = true
+verify_certificate = true
+verify_hostname = true
+EOF
+  if [ "${MTLS_USE_CA:-0}" = 1 ]; then
+    printf 'ca_file = "%s/ca.crt"\n' "$tls_dir"
+  fi
+  cat <<EOF
+crt_file = "$tls_dir/client.crt"
+key_file = "$tls_dir/client.key"
+[sinks.nano_vector.buffer]
+type = "disk"
+max_size = 268435488
+when_full = "block"
+
+EOF
+}
 render() {
-  printf '# nano-connect %s; source-bound credentials, original message on the wire\n' "$VERSION"
+  if [ "$TRANSPORT" = native ] && [ -z "$TARGET" ]; then
+    printf '# nano-connect %s; nano/spool Vector Native v2 mTLS uplink\n' "$VERSION"
+  else
+    printf '# nano-connect %s; source-bound credentials, original message on the wire\n' "$VERSION"
+  fi
   if [ "$OS" = windows ]; then printf 'data_dir = "C:/ProgramData/Vector/data"\n'; else printf 'data_dir = "/var/lib/vector"\n'; fi
-  if [ -z "$TARGET" ]; then
+  if [ -z "$TARGET" ] && [ "$TRANSPORT" != native ]; then
     local secret_path=/etc/vector/secrets
     [ "$OS" != windows ] || secret_path=C:/ProgramData/Vector/secrets
     printf '[secret.nano_ingest]\ntype = "directory"\npath = "%s"\nremove_trailing_whitespace = true\n' "$secret_path"
@@ -769,6 +1104,17 @@ render() {
   while read -r st p m; do [ -z "$st" ] || render_socket "$st" "$p" "$m"; done < "$WORK/selected"
   if [ -n "$TARGET" ]; then
     printf '[sinks.out]\ntype = "vector"\ninputs = ["%s"]\naddress = %s\nacknowledgements.enabled = true\n[sinks.out.buffer]\ntype = "disk"\nmax_size = 268435488\nwhen_full = "block"\n' "$NATIVE_INPUT" "$(q "$TARGET")"
+  elif [ "$TRANSPORT" = native ]; then
+    local native_inputs='' sep='' acks=false
+    if [ "$COMMAND" = add-agent ]; then
+      native_inputs="\"$NATIVE_INPUT\""; acks=true
+    else
+      if [ "$COMMAND" = add-aggregator ]; then native_inputs='"agents"'; sep=', '; fi
+      while read -r st p m; do
+        [ -z "$st" ] || { native_inputs="${native_inputs}${sep}\"${st}_tag\""; sep=', '; }
+      done < "$WORK/selected"
+    fi
+    render_native_sink "$native_inputs" "$acks"
   else
     if [ -s "$WORK/agent-types" ]; then
       printf '[transforms.by_source]\ntype = "route"\ninputs = ["%s"]\n' "$UPSTREAM"
@@ -789,9 +1135,13 @@ services:
     command: ["--config", "/etc/vector/vector.toml"]
     volumes:
       - ./vector.toml:/etc/vector/vector.toml:ro
-      - ./secrets:/etc/vector/secrets:ro
-      - nano-data:/var/lib/vector
 EOF
+  if [ "$TRANSPORT" = native ]; then
+    printf '      - ./tls:/etc/vector/tls:ro\n'
+  else
+    printf '      - ./secrets:/etc/vector/secrets:ro\n'
+  fi
+  printf '      - nano-data:/var/lib/vector\n'
   if [ "$COMMAND" = add-aggregator ] || [ -s "$WORK/selected" ]; then
     printf '    ports:\n'
     [ "$COMMAND" != add-aggregator ] || printf '      - "%s:%s"\n' "$AGENT_PORT" "$AGENT_PORT"
@@ -905,6 +1255,9 @@ verify_evidence() {
         if [ -z "$stored" ]; then
           stored=$(printf '%s' "$row" | sed -n 's/.*"metadata"[[:space:]]*:[[:space:]]*{[^}]*"log_source"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p')
         fi
+        if [ -z "$stored" ]; then
+          stored=$(get source_type "$row" || :)
+        fi
         if [ "$stored" = "$st" ] && printf '%s' "$row" | grep -Fq "$marker"; then found=1; break; fi
       done < "$WORK/evidence-results"
       if [ "$found" = 1 ]; then note "Evidence searchable under token source $st: $marker"
@@ -926,27 +1279,56 @@ verify() {
   # bound route, whatever the sender claimed), within --window minutes.
   safe_id "$SOURCE"; search "metadata.log_source=\"$SOURCE\""
   printf '%s' "$RESPONSE" | records results > "$WORK/results" || fail 'Malformed search response'
-  local count generic failed row parsed cls
+  local count generic failed row parsed cls ocsf_ver='' row_ver=''
   count=$(wc -l < "$WORK/results" | tr -d ' '); generic=0; failed=0; parsed=0
   while IFS= read -r row; do
-    # OCSF parsers report failures in unmapped.parse_error (or mark a minimal fallback record
-    # with unmapped.parse_fallback); pre-OCSF-lane failures reach the generic lane, which keeps
-    # the original record under unmapped, so they carry unmapped.metadata.parse_error AND the
-    # generic marker. Failures are checked first so they aren't reported as generic.
+    if [ -z "$ocsf_ver" ]; then
+      row_ver=$(get metadata.version "$row" || :)
+      if [ -z "$row_ver" ]; then
+        row_ver=$(printf '%s' "$row" | sed -n 's/.*"metadata"[[:space:]]*:[[:space:]]*{[^}]*"version"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p')
+      fi
+      [ -z "$row_ver" ] || ocsf_ver=$row_ver
+    fi
+    # OCSF parsers report failures in unmapped.parse_error (or unmapped._vrl_error on nano/spool
+    # / nano/etch, or unmapped.parse_fallback); pre-OCSF-lane failures reach the generic lane
+    # under unmapped.metadata.parse_error. Failures are checked first so they aren't counted generic.
     if printf '%s' "$row" | grep -Eq '"((unmapped|metadata)[.])*parse_error"[[:space:]]*:[[:space:]]*"[^" ]'; then failed=$((failed+1))
+    elif printf '%s' "$row" | grep -Eq '"(unmapped[.])?_vrl_error"[[:space:]]*:[[:space:]]*"[^" ]'; then failed=$((failed+1))
     elif printf '%s' "$row" | grep -Eq '"(unmapped[.])?parse_fallback"[[:space:]]*:[[:space:]]*([^fn"[:space:]]|"[^"])'; then failed=$((failed+1))
-    # The generic lane's marker sits at unmapped.metadata.parser_type on OCSF rows.
+    # Generic lane marker on ClickHouse sits at unmapped.metadata.parser_type.
     elif printf '%s' "$row" | grep -Eq '"((unmapped|metadata)[.])*parser_type"[[:space:]]*:[[:space:]]*"generic"'; then generic=$((generic+1))
     elif cls=$(get class_uid "$row") && [ -n "$cls" ] && [ "$cls" != 0 ]; then
-      # A real OCSF class is normalized. Class 0 (Base Event) is a correct parse for some
-      # sources, so it counts as neither normalized nor generic.
+      # A real OCSF class is normalized. Class 0 (Base Event) with no quarantine/error marker is
+      # a valid parse for some sources, so it counts as neither normalized nor generic.
       parsed=$((parsed+1))
+    elif printf '%s' "$row" | grep -Eq '"(unmapped[.])?_fingerprint"[[:space:]]*:[[:space:]]*"[^" ]'; then
+      # nano/spool quarantines unmatched events with class_uid=0 and unmapped._fingerprint.
+      generic=$((generic+1))
     fi
   done < "$WORK/results"
-  note "$count fresh events under metadata.log_source=$SOURCE in the last $WINDOW minutes ($parsed normalized, $generic generic, $failed parser failures; sample limit 100)"
+  local ver_note=''
+  [ -z "$ocsf_ver" ] || ver_note=" [OCSF $ocsf_ver]"
+  note "$count fresh events under metadata.log_source=$SOURCE in the last $WINDOW minutes ($parsed normalized, $generic generic, $failed parser failures; sample limit 100)$ver_note"
   [ "$count" -gt 0 ] || return 1
 }
 connect_flow() {
+  if [ "$TRANSPORT" = native ]; then
+    api GET setup/status
+    [ "$(get initialized "$RESPONSE")" = true ] || fail 'Complete initial server setup first'
+    resolve_ingest
+    discover_vector_native
+    [ "$VN_SUPPORTED" = 0 ] || [ "$VN_ENABLED" = true ] || fail 'Vector Native v2 mTLS listener is disabled on this nano/spool instance'
+    resolve_mtls_bundle
+    local host port
+    host=${VECTOR_HOST:-$(host_of "$INGEST_ORIGIN")}
+    port=${VECTOR_PORT:-6000}
+    host_check "$host"; port_check "$port"
+    if probe_vector_native_grpc "$host" "$port" mtls; then
+      note "Vector Native v2 mTLS ($host:$port): HealthCheck SERVING; connection verified"
+      return 0
+    fi
+    fail "Vector Native v2 mTLS ($host:$port) failed ($GRPC_PROBE_STATE); verify certificates and listener status"
+  fi
   [ -n "$SOURCE" ] || SOURCE=$(prompt 'Existing source for connectivity test (--source)' '')
   safe_id "$SOURCE"; load_tokens
   api GET setup/status
@@ -957,6 +1339,10 @@ connect_flow() {
   marker=nano-connect-$(date +%s)-$$-$RANDOM
   if [ "$TRANSPORT" = hec ]; then
     request POST "${INGEST_URL%/}/services/collector/event" "{\"sourcetype\":$(q "$SOURCE"),\"event\":$(q "nano-connect connectivity test $marker")}" hec || fail "Ingest rejected (HTTP $HTTP_CODE)"
+  elif [ "$TRANSPORT" = otlp ]; then
+    local now_ns
+    now_ns="$(date +%s)000000000"
+    request POST "${INGEST_URL%/}/v1/logs" "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"nano-connect\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":$(q "$now_ns"),\"severityText\":\"INFO\",\"body\":{\"stringValue\":$(q "nano-connect connectivity test $marker")}}]}]}]}" ingest || fail "OTLP ingest rejected (HTTP $HTTP_CODE)"
   else
     request POST "$INGEST_URL" "{\"message\":$(q "nano-connect connectivity test $marker")}" ingest || fail "Ingest rejected (HTTP $HTTP_CODE)"
   fi
@@ -967,6 +1353,165 @@ connect_flow() {
   done
   search '*'
   fail 'Event accepted but not searchable after 46 seconds; inspect source parser and server pipeline'
+}
+# Live health & transport preflight against nano/spool (and ClickHouse backwards compatibility).
+# Never assumes ClickHouse or a server-side Vector sidecar.
+health_preflight_flow() {
+  local mode=$1 failures=0 is_spool=0
+  # 1. Control-plane setup & version/capabilities
+  if probe_http GET "$URL/api/setup/status" '' none; then
+    local init
+    init=$(get initialized "$RESPONSE" || printf 'unknown')
+    note "API ($URL): reachable, initialized=$init"
+  else
+    failures=$((failures + 1))
+    printf 'connect: API (%s) setup probe failed (HTTP %s)\n' "$URL" "$HTTP_CODE" >&2
+  fi
+  resolve_ingest
+  if [ -n "$SERVER_VERSION" ]; then
+    local ver_tag=''
+    if is_nanospool_version "$SERVER_VERSION"; then ver_tag=' (nano/spool)'; is_spool=1; fi
+    note "Capabilities: edition=${SERVER_EDITION:-unknown}, version=${SERVER_VERSION}${ver_tag}"
+  fi
+  # 2. Ingest front door: /readyz, /health (nano/spool) + /services/collector/health (HEC)
+  local ready_ok=0
+  if probe_http GET "$INGEST_ORIGIN/readyz" '' none; then
+    local r_ready r_parsers r_paused r_bp
+    r_ready=$(get ready "$RESPONSE" || :)
+    r_parsers=$(get parsers_loaded "$RESPONSE" || :)
+    r_paused=$(get ingestion_paused "$RESPONSE" || printf 'false')
+    r_bp=$(get disk_backpressured "$RESPONSE" || printf 'false')
+    if [ "$r_ready" = true ]; then
+      is_spool=1; ready_ok=1
+      note "Ingest nano/spool ($INGEST_ORIGIN/readyz): ready (parsers_loaded=${r_parsers:-?}, paused=$r_paused, backpressure=$r_bp)"
+    elif [ -n "$r_ready" ]; then
+      is_spool=1; failures=$((failures + 1))
+      printf 'connect: Ingest nano/spool (%s/readyz) NOT ready (paused=%s, backpressure=%s)\n' "$INGEST_ORIGIN" "$r_paused" "$r_bp" >&2
+    fi
+  elif [ "$HTTP_CODE" = 503 ]; then
+    is_spool=1; failures=$((failures + 1))
+    printf 'connect: Ingest nano/spool (%s/readyz) returned HTTP 503 (not ready)\n' "$INGEST_ORIGIN" >&2
+  fi
+  if [ "$ready_ok" = 0 ] && [ "$is_spool" = 0 ]; then
+    if probe_http GET "$INGEST_ORIGIN/health" '' none; then
+      local h_status h_parsers
+      h_status=$(get status "$RESPONSE" || printf 'ok')
+      h_parsers=$(get parsers_loaded "$RESPONSE" || :)
+      if [ -n "$h_parsers" ]; then
+        is_spool=1; ready_ok=1
+        note "Ingest nano/spool ($INGEST_ORIGIN/health): status=$h_status (parsers_loaded=$h_parsers)"
+      else
+        ready_ok=1
+        note "Ingest ($INGEST_ORIGIN/health): status=$h_status"
+      fi
+    fi
+  fi
+  if probe_http GET "$HEC_ORIGIN/services/collector/health" '' none; then
+    ready_ok=1
+    note "Splunk HEC ($HEC_ORIGIN/services/collector/health): healthy (HTTP 200)"
+  else
+    if [ "$TRANSPORT" = hec ] || [ "$is_spool" = 1 ]; then
+      failures=$((failures + 1))
+      printf 'connect: Splunk HEC (%s/services/collector/health) unhealthy (HTTP %s)\n' "$HEC_ORIGIN" "$HTTP_CODE" >&2
+    fi
+  fi
+  if [ "$ready_ok" = 0 ]; then
+    failures=$((failures + 1))
+    printf 'connect: Ingest front door (%s) unreachable\n' "$INGEST_ORIGIN" >&2
+  fi
+  # 3. OTLP/HTTP route check (/otlp/v1/{logs,traces,metrics})
+  local otlp_bad=0 otlp_path otlp_summary=''
+  for otlp_path in logs traces metrics; do
+    probe_http POST "$INGEST_ORIGIN/otlp/v1/$otlp_path" '{}' none || :
+    otlp_summary="${otlp_summary:+$otlp_summary, }$otlp_path=$HTTP_CODE"
+    case "$HTTP_CODE" in 000|404|502|503|504) otlp_bad=1 ;; esac
+  done
+  if [ "$otlp_bad" = 0 ]; then
+    note "OTLP/HTTP ($INGEST_ORIGIN/otlp/v1/*): mounted ($otlp_summary)"
+  elif [ "$TRANSPORT" = otlp ]; then
+    failures=$((failures + 1))
+    printf 'connect: OTLP/HTTP (%s/otlp/v1/*) unavailable (%s)\n' "$INGEST_ORIGIN" "$otlp_summary" >&2
+  fi
+  # 4. Search service health (nano/spool nano_ocsf stats or authenticated search fallback)
+  local search_origin
+  search_origin=$(origin_of "$SEARCH_URL")
+  if probe_http GET "$search_origin/health" '' none; then
+    local sh_status
+    sh_status=$(get status "$RESPONSE" || printf 'ok')
+    if printf '%s' "$RESPONSE" | grep -Fq '"nano_ocsf"'; then
+      is_spool=1
+      note "Search nano/spool ($search_origin/health): status=$sh_status"
+    else
+      note "Search ($search_origin/health): status=$sh_status"
+    fi
+  elif [ -n "$API_KEY" ]; then
+    search '*'
+    note "Search ($SEARCH_URL): reachable and authenticated"
+  fi
+  # 5. Vector Native v2 mTLS (:6000) status & live preflight
+  discover_vector_native
+  if [ "$VN_SUPPORTED" = 1 ]; then
+    is_spool=1
+    note "Vector Native v2 mTLS: enabled=${VN_ENABLED:-false}, listen=${VN_LISTEN_ADDR:-unset}, nodes=${VN_NODES_ENABLED}/${VN_NODES_TOTAL}, client_cas=${VN_CLIENT_CA_COUNT}${VN_SERVER_NOT_AFTER:+, server_cert_expires=$VN_SERVER_NOT_AFTER}"
+    if [ "$TRANSPORT" = native ] && [ "$VN_ENABLED" != true ]; then
+      failures=$((failures + 1))
+      printf 'connect: Vector Native v2 mTLS listener is disabled on this nano/spool instance\n' >&2
+    fi
+  fi
+  if [ "$TRANSPORT" = native ] || [ -n "$MTLS_DIR" ] || [ -n "$VECTOR_HOST" ] || [ -n "$VECTOR_PORT_EXPLICIT" ]; then
+    local vn_host vn_port
+    vn_host=${VECTOR_HOST:-$(host_of "$INGEST_ORIGIN")}
+    vn_port=${VECTOR_PORT:-6000}
+    host_check "$vn_host"; port_check "$vn_port"
+    if [ -n "$MTLS_DIR" ]; then
+      resolve_mtls_bundle
+      if probe_vector_native_grpc "$vn_host" "$vn_port" anon; then
+        printf 'connect: warning: Vector Native %s:%s accepted an anonymous connection without a client certificate\n' "$vn_host" "$vn_port" >&2
+      elif [ "$GRPC_PROBE_STATE" = rejected ]; then
+        note "Vector Native $vn_host:$vn_port: mandatory mTLS enforced (rejected anonymous client)"
+      fi
+      if probe_vector_native_grpc "$vn_host" "$vn_port" mtls; then
+        note "Vector Native $vn_host:$vn_port: mTLS + gRPC HealthCheck SERVING (grpc-status=0)"
+      else
+        failures=$((failures + 1))
+        printf 'connect: Vector Native %s:%s mTLS HealthCheck failed (%s)\n' "$vn_host" "$vn_port" "$GRPC_PROBE_STATE" >&2
+      fi
+    else
+      if probe_vector_native_grpc "$vn_host" "$vn_port" anon; then
+        printf 'connect: warning: Vector Native %s:%s accepted anonymous TLS without a client certificate\n' "$vn_host" "$vn_port" >&2
+      elif [ "$GRPC_PROBE_STATE" = rejected ]; then
+        note "Vector Native $vn_host:$vn_port: mandatory mTLS enforced (pass --mtls-dir <dir> to verify a client bundle)"
+      else
+        failures=$((failures + 1))
+        printf 'connect: Vector Native %s:%s unreachable (%s)\n' "$vn_host" "$vn_port" "$GRPC_PROBE_STATE" >&2
+      fi
+      if [ "$TRANSPORT" = native ]; then
+        failures=$((failures + 1))
+        printf 'connect: --transport native requires --mtls-dir <dir> with client.crt and client.key\n' >&2
+      fi
+    fi
+  fi
+  # 6. Native Syslog (:15514 / :514) TCP check when requested
+  if [ "$TRANSPORT" = syslog ] || [ -n "$SYSLOG_PORT" ] || [ -n "$SYSLOG_HOST" ]; then
+    local sl_host sl_port
+    sl_host=${SYSLOG_HOST:-$(host_of "$INGEST_ORIGIN")}
+    sl_port=${SYSLOG_PORT:-514}
+    host_check "$sl_host"; port_check "$sl_port"
+    if probe_tcp "$sl_host" "$sl_port"; then
+      note "Native Syslog TCP $sl_host:$sl_port: reachable"
+    else
+      failures=$((failures + 1))
+      printf 'connect: Native Syslog TCP %s:%s unreachable\n' "$sl_host" "$sl_port" >&2
+    fi
+  fi
+  # 7. Optional OCSF 1.10.0 verify check when --source is provided
+  if [ -n "$SOURCE" ] && [ -n "$API_KEY" ]; then
+    verify || failures=$((failures + 1))
+  fi
+  [ "$failures" = 0 ] || fail "$mode failed ($failures issue(s))"
+  local backend_label=ClickHouse
+  [ "$is_spool" = 0 ] || backend_label=nano/spool
+  note "$mode passed ($backend_label${SERVER_VERSION:+ $SERVER_VERSION})"
 }
 parsers() {
   api GET parser-repositories
@@ -994,12 +1539,20 @@ parsers() {
 help_text() {
   cat <<EOF
 nano-connect $VERSION — Bash 3.2+, curl, coreutils, awk/sed/grep (jq optional)
-Usage: bash connect.sh [connect|add-source|add-agent|add-aggregator|list-sources|sync-parsers|verify|rotate-token|revoke-token|otlp-config] [flags]
+Usage: bash connect.sh [connect|preflight|health|add-source|add-agent|add-aggregator|list-sources|sync-parsers|verify|rotate-token|revoke-token|otlp-config] [flags]
   --url URL / NANO_URL (the nano app)    --api-key KEY / NANO_API_KEY
   --email EMAIL / NANO_EMAIL            --password PASSWORD / NANO_PASSWORD
   --env-file FILE (read BASE_URL only; never execute)
-  --transport hec|http / NANO_TRANSPORT (default hec: the HEC listener; http: <ingest>/ingest)
-  --ingest-base ORIGIN / NANO_INGEST_BASE (dedicated ingest host, e.g. https://ingest.example.com)
+  --transport hec|http|native|otlp|syslog / NANO_TRANSPORT
+      hec (default): Splunk HEC (/services/collector/event)
+      http: HTTP ingest (<ingest>/ingest)
+      native: nano/spool Vector Native v2 gRPC/mTLS (:6000; requires --mtls-dir)
+      otlp: OTLP/HTTP (<ingest>/otlp/v1/{logs,traces,metrics})
+      syslog: nano/spool native Syslog TCP check (preflight/health)
+  --mtls-dir DIR / NANO_MTLS_DIR (client.crt, client.key, ca.crt/server-ca.crt for :6000 mTLS)
+  --vector-host HOST / NANO_VECTOR_HOST --vector-port PORT / NANO_VECTOR_PORT (6000)
+  --syslog-host HOST / NANO_SYSLOG_HOST --syslog-port PORT / NANO_SYSLOG_PORT (514 or 15514)
+  --ingest-base ORIGIN / NANO_INGEST_BASE (dedicated ingest origin, e.g. http://127.0.0.1:18080 or https://ingest.example.com)
   --ingest-url URL / NANO_INGEST_URL (exact URL for the transport)
   --search-url URL / NANO_SEARCH_URL
   --source TYPE / NANO_SOURCE           --sources a,b:tcp,c:http / NANO_SOURCES
@@ -1016,17 +1569,20 @@ Usage: bash connect.sh [connect|add-source|add-agent|add-aggregator|list-sources
   --wait-seconds SECONDS / NANO_WAIT_SECONDS (120; evidence deadline)
   --version                            --help
 Secrets are never shown. Prefer env variables/private files over secret flags.
-Ingest: the instance's configured ingest base (Log Sources ingest endpoint) is used
-when it is dedicated; the app host's /ingest only when none is configured. Events are
-never sent to the app host while a dedicated ingest base is configured.
-OTLP exporters (otlp-config) use the source-bound Bearer token at <ingest>/otlp/v1/*.
+Supports nano/spool (built-in :18080 HTTP/HEC/OTLP, :6000 Vector Native v2 mTLS, :514/:15514 Syslog,
+zero external Vector sidecar required) and ClickHouse-backed nano deployments.
 EOF
 }
 main() {
   URL=${NANO_URL:-}; API_KEY=${NANO_API_KEY:-}; EMAIL=${NANO_EMAIL:-}; PASSWORD=${NANO_PASSWORD:-}; JWT=
-  INGEST_URL=${NANO_INGEST_URL:-}; INGEST_BASE=${NANO_INGEST_BASE:-}; DELIVERY=; SEARCH_URL=${NANO_SEARCH_URL:-}; ENV_FILE=
+  INGEST_URL=${NANO_INGEST_URL:-}; INGEST_BASE=${NANO_INGEST_BASE:-}; INGEST_ORIGIN=; HEC_ORIGIN=; DELIVERY=; SEARCH_URL=${NANO_SEARCH_URL:-}; ENV_FILE=
+  SERVER_VERSION=; SERVER_EDITION=
   SOURCE=${NANO_SOURCE:-}; SOURCES=${NANO_SOURCES:-}; OUT=${NANO_OUT_DIR:-}; OS=${NANO_OS:-}; TARGET=${NANO_TARGET:-}
   TRANSPORT=${NANO_TRANSPORT:-hec}; TOKEN_DIR=${NANO_TOKEN_DIR:-}; ROTATE=0; RUN=0; JOURNALD=1; FILES=; FILE_SOURCE=application
+  MTLS_DIR=${NANO_MTLS_DIR:-}; VECTOR_HOST=${NANO_VECTOR_HOST:-}; VECTOR_PORT=${NANO_VECTOR_PORT:-}; VECTOR_PORT_EXPLICIT=${NANO_VECTOR_PORT:-}
+  SYSLOG_HOST=${NANO_SYSLOG_HOST:-}; SYSLOG_PORT=${NANO_SYSLOG_PORT:-}
+  MTLS_CRT=; MTLS_KEY=; MTLS_CA=; MTLS_USE_CA=0; GRPC_PROBE_STATE=
+  VN_SUPPORTED=0; VN_ENABLED=; VN_LISTEN_ADDR=; VN_CLIENT_CA_COUNT=0; VN_SERVER_NOT_AFTER=; VN_NODES_ENABLED=0; VN_NODES_TOTAL=0; VN_SERVER_CA_PEM=
   AGENT_PORT=9000; WINDOW=15; DEPLOY_PARSERS=0; NATIVE_INPUT=tag; ADD_OFFICIAL=0; BUILTIN=0; YES=${NANO_YES:-0}; NONINTERACTIVE=${NANO_NON_INTERACTIVE:-0}
   CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/nano-connect-bash
   COMMAND=connect; UPSTREAM=tag; TOKEN=; HEC_CHANNEL=
@@ -1035,13 +1591,13 @@ main() {
   [ -z "${NANO_TOKEN_FILE:-}${NANO_CREDENTIAL_ID:-}" ] || fail 'NANO_TOKEN_FILE/NANO_CREDENTIAL_ID were lake-hosted credentials, removed in 0.5.0; use --token-dir or let connect issue a token'
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      connect|add-source|add-agent|add-aggregator|list-sources|list-devices|sync-parsers|verify|rotate-token|revoke-token|otlp-config) COMMAND=$1; shift ;;
+      connect|preflight|health|add-source|add-agent|add-aggregator|list-sources|list-devices|sync-parsers|verify|rotate-token|revoke-token|otlp-config) COMMAND=$1; shift ;;
       --help|-h) help_text; return ;; --version|-v) printf '%s\n' "$VERSION"; return ;;
       --yes) YES=1; NONINTERACTIVE=1; shift ;; --non-interactive) NONINTERACTIVE=1; shift ;;
       --run) RUN=1; shift ;; --rotate) ROTATE=1; shift ;; --no-journald) JOURNALD=0; shift ;;
       --add-official) ADD_OFFICIAL=1; shift ;; --builtin-only) BUILTIN=1; shift ;;
       --to-nano) TARGET=; shift ;;
-      --url|--api-key|--email|--password|--env-file|--ingest-url|--search-url|--source|--sources|--devices|--out-dir|--os|--target|--transport|--token-dir|--ingest-base|--files|--file-source|--agent-port|--window|--evidence-file|--wait-seconds)
+      --url|--api-key|--email|--password|--env-file|--ingest-url|--search-url|--source|--sources|--devices|--out-dir|--os|--target|--transport|--token-dir|--ingest-base|--files|--file-source|--agent-port|--window|--evidence-file|--wait-seconds|--mtls-dir|--vector-host|--vector-port|--syslog-host|--syslog-port)
         [ "$#" -ge 2 ] || fail 'Flag requires a value'
         case "$1" in
           --url) URL=$2 ;; --api-key) API_KEY=$2 ;; --email) EMAIL=$2 ;; --password) PASSWORD=$2 ;; --env-file) ENV_FILE=$2 ;;
@@ -1050,18 +1606,31 @@ main() {
           --ingest-base) INGEST_BASE=$2 ;; --transport) TRANSPORT=$2 ;; --token-dir) TOKEN_DIR=$2 ;; --files) FILES=$2 ;; --file-source) FILE_SOURCE=$2 ;;
           --agent-port) AGENT_PORT=$2 ;; --window) WINDOW=$2 ;;
           --evidence-file) EVIDENCE_FILE=$2 ;; --wait-seconds) WAIT_SECONDS=$2 ;;
+          --mtls-dir) MTLS_DIR=$2 ;; --vector-host) VECTOR_HOST=$2 ;; --vector-port) VECTOR_PORT=$2; VECTOR_PORT_EXPLICIT=$2 ;;
+          --syslog-host) SYSLOG_HOST=$2 ;; --syslog-port) SYSLOG_PORT=$2 ;;
         esac; shift 2 ;;
       --token-file|--credential-id) fail 'Lake-hosted source credentials were removed in 0.5.0; connect issues a per-source ingest token, or use --token-dir' ;;
       --ingest-token) fail 'Shared ingest token removed; use --token-dir with one bound credential per source' ;;
-      --mtls-dir|--vector-host|--vector-port) fail 'Direct native nano uplink bypasses source credentials; use HEC/HTTP' ;;
       --deploy-parsers) DEPLOY_PARSERS=1; shift ;;
       *) fail 'Unknown command or flag; see --help' ;;
     esac
   done
-  case "$TRANSPORT" in hec|http) ;; *) fail 'Use http or hec; native nano uplink bypasses source-bound credentials' ;; esac
   # An OTLP exporter has its own destination (<ingest>/otlp); --ingest-url here
   # is the OTLP endpoint and is saved separately from the collector transports.
   [ "$COMMAND" != otlp-config ] || TRANSPORT=otlp
+  case "$COMMAND" in
+    preflight|health)
+      case "$TRANSPORT" in hec|http|native|otlp|syslog) ;; *) fail 'Invalid --transport (expected hec, http, native, otlp, or syslog)' ;; esac ;;
+    connect)
+      case "$TRANSPORT" in hec|http|native|otlp) ;; *) fail 'Use --transport hec, http, otlp, or native' ;; esac ;;
+    otlp-config) ;;
+    *)
+      case "$TRANSPORT" in hec|http|native) ;; *) fail 'Use --transport hec, http, or native (Vector Native v2 mTLS with --mtls-dir)' ;; esac ;;
+  esac
+  [ -z "$VECTOR_HOST" ] || host_check "$VECTOR_HOST"
+  [ -z "$VECTOR_PORT" ] || port_check "$VECTOR_PORT"
+  [ -z "$SYSLOG_HOST" ] || host_check "$SYSLOG_HOST"
+  [ -z "$SYSLOG_PORT" ] || port_check "$SYSLOG_PORT"
   if ! [[ "$WAIT_SECONDS" =~ ^[0-9]{1,3}$ ]] || [ "$WAIT_SECONDS" -gt 120 ]; then fail 'Evidence deadline must be 0-120 seconds'; fi
   WAIT_SECONDS=$((10#$WAIT_SECONDS))
   safe_id "$FILE_SOURCE"
@@ -1080,12 +1649,14 @@ main() {
   fi
   case "$COMMAND" in
     connect) connect_flow ;;
+    preflight) health_preflight_flow preflight ;;
+    health) health_preflight_flow health ;;
     verify) verify ;;
     sync-parsers) parsers ;;
     otlp-config)
       [ -n "$SOURCE" ] || fail 'Pass --source for this OTLP exporter'
       safe_id "$SOURCE"; load_tokens
-      # OTLP goes through the ingest edge's /otlp (token checked per request).
+      # OTLP goes through nano/spool (:18080/otlp) or the ingest edge's /otlp (token checked per request).
       resolve_ingest
       [ -n "$OUT" ] || OUT=./onboarding/otlp-$SOURCE
       private_dir "$OUT"; private_dir "$OUT/secrets"
@@ -1128,9 +1699,36 @@ main() {
       ;;
     add-source|add-agent|add-aggregator)
       if [ -z "$TARGET" ]; then
-        load_tokens
-        load_catalog
-        resolve_ingest
+        if [ "$TRANSPORT" = native ]; then
+          resolve_ingest
+          discover_vector_native
+          [ "$VN_SUPPORTED" = 0 ] || [ "$VN_ENABLED" = true ] || fail 'Vector Native v2 mTLS listener is disabled on this nano/spool instance'
+          resolve_mtls_bundle
+          VECTOR_HOST=${VECTOR_HOST:-$(host_of "$INGEST_ORIGIN")}
+          VECTOR_PORT=${VECTOR_PORT:-6000}
+          host_check "$VECTOR_HOST"; port_check "$VECTOR_PORT"
+          if probe_vector_native_grpc "$VECTOR_HOST" "$VECTOR_PORT" mtls; then
+            note "Vector Native v2 mTLS ($VECTOR_HOST:$VECTOR_PORT): preflight HealthCheck SERVING"
+          elif [ "$GRPC_PROBE_STATE" = rejected ] || [ "$GRPC_PROBE_STATE" = server-ca-error ]; then
+            fail "Vector Native v2 mTLS ($VECTOR_HOST:$VECTOR_PORT) rejected bundle ($GRPC_PROBE_STATE); check client.crt/client.key/ca.crt"
+          else
+            note "Vector Native v2 mTLS ($VECTOR_HOST:$VECTOR_PORT): unreachable from this host ($GRPC_PROBE_STATE); generating collector config anyway"
+          fi
+          # Best-effort catalog load for source selection / parser deployment (no per-source tokens required for :6000 mTLS).
+          if request GET "$URL/api/ingest-tokens"; then
+            LISTING=$RESPONSE
+            printf '%s' "$LISTING" | records sources > "$WORK/sources" || : > "$WORK/sources"
+            printf '%s' "$LISTING" | records tokens > "$WORK/tokens" || : > "$WORK/tokens"
+            DELIVERY=$(get delivery "$LISTING" || :)
+          else
+            : > "$WORK/sources"; : > "$WORK/tokens"
+          fi
+          load_catalog
+        else
+          load_tokens
+          load_catalog
+          resolve_ingest
+        fi
       fi
       : > "$WORK/selected"; : > "$WORK/agent-types"
       if [ "$COMMAND" = add-agent ]; then
@@ -1154,8 +1752,20 @@ main() {
       fi
       if [ -n "$FILES" ] && grep -Fxq "$FILE_SOURCE" "$WORK/agent-types"; then fail 'File source must differ from built-in agent routes'; fi
       [ -n "$OUT" ] || OUT=./onboarding/$COMMAND${OS:+-$OS}
-      private_dir "$OUT"; OUT=$(cd "$OUT" && pwd); private_dir "$OUT/secrets"
-      if [ -z "$TARGET" ]; then
+      private_dir "$OUT"; OUT=$(cd "$OUT" && pwd)
+      if [ -z "$TARGET" ] && [ "$TRANSPORT" = native ]; then
+        private_dir "$OUT/tls"
+        atomic "$OUT/tls/client.crt" < "$MTLS_CRT"
+        atomic "$OUT/tls/client.key" < "$MTLS_KEY"
+        if [ "${MTLS_USE_CA:-0}" = 1 ] && [ -n "$MTLS_CA" ]; then atomic "$OUT/tls/ca.crt" < "$MTLS_CA"; fi
+        if [ "$DEPLOY_PARSERS" = 1 ]; then
+          { cat "$WORK/agent-types"; awk '{print $1}' "$WORK/selected"; [ -z "$FILES" ] || printf '%s\n' "$FILE_SOURCE"; } | sort -u > "$WORK/wanted"
+          while IFS= read -r st; do
+            [ -z "$st" ] || review_parser "$st"
+          done < "$WORK/wanted"
+        fi
+      elif [ -z "$TARGET" ]; then
+        private_dir "$OUT/secrets"
         { cat "$WORK/agent-types"; awk '{print $1}' "$WORK/selected"; [ -z "$FILES" ] || printf '%s\n' "$FILE_SOURCE"; } | sort -u > "$WORK/wanted"
         while IFS= read -r st; do
           [ -n "$st" ] || continue
@@ -1174,7 +1784,11 @@ main() {
       render | atomic "$OUT/vector.toml"
       if [ "$COMMAND" != add-agent ]; then compose | atomic "$OUT/docker-compose.yml"; fi
       platform_artifacts
-      printf '%s\n' 'Generated with nano-connect. Mount secrets/ at /etc/vector/secrets (0700 dir, 0600 files).' 'Syslog/aggregator: run docker compose up -d only on the intended collector host. Agents: install the generated service on the endpoint. No installer runs automatically.' 'For bare-metal Vector, copy secrets to /etc/vector/secrets and supply vector.toml to your service.' 'For Windows, run the generated install-agent.ps1 as Administrator on the endpoint; secrets are ACL-restricted.' | atomic "$OUT/README.txt"
+      if [ "$TRANSPORT" = native ] && [ -z "$TARGET" ]; then
+        printf '%s\n' 'Generated with nano-connect for nano/spool Vector Native v2 mTLS (:6000).' 'Mount tls/ at /etc/vector/tls (0700 dir, 0600 key) — zero external Vector sidecar required on the server.' 'Syslog/aggregator: run docker compose up -d only on the intended collector host. Agents: install the generated service on the endpoint.' | atomic "$OUT/README.txt"
+      else
+        printf '%s\n' 'Generated with nano-connect. Mount secrets/ at /etc/vector/secrets (0700 dir, 0600 files).' 'Syslog/aggregator: run docker compose up -d only on the intended collector host. Agents: install the generated service on the endpoint. No installer runs automatically.' 'For bare-metal Vector, copy secrets to /etc/vector/secrets and supply vector.toml to your service.' 'For Windows, run the generated install-agent.ps1 as Administrator on the endpoint; secrets are ACL-restricted.' | atomic "$OUT/README.txt"
+      fi
       note "Artifacts generated in $OUT"
       if [ "$RUN" = 1 ]; then
         [ "$COMMAND" != add-agent ] || fail 'Agent artifacts generated; install the service on the intended endpoint'

@@ -1,4 +1,25 @@
-# Parity: connect.sh 0.4.4 (lake hosted model) → 0.5.0 (ClickHouse product)
+# Parity: connect.sh 0.4.4 (lake) → 0.5.0 (ClickHouse) → 0.6.0 (`nano/spool` `v2.5.0-rc.1`)
+
+0.6.0 adds first-class support for **`nano/spool`** (`v2.5.0-rc.1`, single-VM
+NVMe-first OCSF `1.10.0` engine with `nano/etch` VRL parsing, built-in `:18080`
+HTTP/HEC/OTLP ingest, built-in `:6000` Vector Native v2 mandatory-mTLS gRPC
+front door, and built-in `:514`/`:15514` Syslog — zero ClickHouse and zero
+server-side Vector sidecar required) while retaining full backwards
+compatibility with ClickHouse deployments.
+
+## `nano/spool` (`v2.5.0-rc.1`) additions in 0.6.0
+
+| Surface | Endpoint / Protocol | Behavior |
+|---|---|---|
+| Vector Native v2 mTLS (`:6000`) | `GET /api/vector-native/status`, HTTP/2 gRPC `POST /vector.Vector/HealthCheck` | First-class `--transport native --mtls-dir <dir>` onboarding, X.509 cert expiry & key-pair validation, automatic `server_ca_pem` fetch, `version = "2"` sink with `tls.ca_file`/`crt_file`/`key_file`, mandatory mTLS anonymous-rejection preflight + live gRPC `SERVING` verification. Fails closed without `--mtls-dir`. |
+| Direct `:18080` / edge HTTPS ingest | `POST /ingest`, `POST /services/collector/event`, `POST /otlp/v1/{logs,traces,metrics}`, `GET /readyz`, `GET /health`, `GET /services/collector/health` | Same-origin port resolution for HTTP/HEC/OTLP (`:18080` or port-less edge HTTPS), loopback alias handling (`localhost` vs `127.0.0.1`), dynamic token sync (`delivery: "http"`), plus `health` and `preflight` subcommands. |
+| Native Syslog (`:514` / `:15514`) | TCP socket reachability (`--transport syslog --syslog-port`) | `preflight` and `health` verify native `nano/spool` Syslog listener reachability. |
+| OCSF `1.10.0` verification & semver | `POST /api/search`, `GET /api/capabilities` (`2.5.0-rc.1`) | `verify` recognizes `nano/spool` / `nano/etch` `unmapped._vrl_error` (parse/pipeline failure), `unmapped._fingerprint` (quarantine/generic when `class_uid == 0`), `metadata.version` (`OCSF 1.10.0`), and `source_type` fallback in evidence checks. Semver parser handles prereleases (`2.5.0-rc.1`). |
+| ClickHouse backwards compatibility | `delivery: "shared_volume"`, `:8088`/`:18088` HEC, legacy generic lane (`parser_type="generic"`) | All 0.5.x ClickHouse workflows, URL resolution, and offline test assertions preserved unchanged. |
+
+---
+
+## 0.4.4 (lake hosted model) → 0.5.0 (ClickHouse product)
 
 0.5.0 retargets the Bash client at the ClickHouse product (nanosiem
 `clickhouse/dev`, the v2.0.0 candidate). Every deployment model (open core,
