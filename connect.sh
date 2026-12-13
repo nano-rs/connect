@@ -936,6 +936,12 @@ render_sink() {
   # The edge /ingest source splits newline-delimited bodies and keeps each
   # text/plain line as the original message; HEC carries it as the event string.
   if [ "$TRANSPORT" = hec ]; then
+    local indexer_ack=true
+    if is_nanospool_version "$SERVER_VERSION" || [ "$(port_of "$INGEST_URL")" = 18080 ]; then
+      # nano/spool does not implement Splunk HEC /services/collector/ack;
+      # enabling indexer_acknowledgements causes Vector to loop on 404 ack polls.
+      indexer_ack=false
+    fi
     cat <<EOF
 [sinks.nano_$st]
 type = "splunk_hec_logs"
@@ -947,7 +953,7 @@ host_key = "src_host"
 encoding.codec = "text"
 compression = "gzip"
 acknowledgements.enabled = true
-acknowledgements.indexer_acknowledgements_enabled = true
+acknowledgements.indexer_acknowledgements_enabled = $indexer_ack
 EOF
   else
     cat <<EOF
