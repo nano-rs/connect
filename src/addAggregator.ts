@@ -14,7 +14,7 @@ import { resolveSavedConnection } from "./core/connection.js";
 import { selectSyslogSources } from "./selectSources.js";
 import { buildIngestEnvFile, MTLS_SECRET_FILES, mtlsArtifacts, resolveUplink } from "./core/uplink.js";
 import { validateHost, validatePort } from "./core/target.js";
-import { preflightNativeUplink } from "./preflight.js";
+import { discoverHttpIngestUrl, preflightNativeUplink } from "./preflight.js";
 import { DEFAULT_IMAGE } from "./core/vector.js";
 import { maybeRunHere } from "./runHere.js";
 import { reviewParsers } from "./reviewParsers.js";
@@ -83,11 +83,16 @@ export async function runAddAggregator(opts: AddAggregatorOptions): Promise<void
   const nanoPort = validatePort(Number(opts.vectorPort ?? detectedNanoPort), "--vector-port");
   const agentPort = validatePort(Number(opts.agentPort ?? DEFAULT_AGENT_PORT), "--agent-port");
 
+  const discoveredIngestUrl =
+    !opts.ingestUrl && !conn.ingestUrl && (opts.transport ?? "native").toLowerCase() === "http"
+      ? await discoverHttpIngestUrl(client, conn.baseUrl)
+      : undefined;
+
   const uplink = resolveUplink({
     baseUrl: conn.baseUrl,
     target: { host: nanoHost, port: nanoPort },
     opts: { ...opts, serverCaPem },
-    savedIngestUrl: conn.ingestUrl,
+    savedIngestUrl: conn.ingestUrl ?? discoveredIngestUrl,
     ingestToken: opts.ingestToken ?? conn.ingestToken,
   });
 

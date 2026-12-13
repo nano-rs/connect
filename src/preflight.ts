@@ -208,6 +208,46 @@ export async function resolveAndProbeIngestHealth(
   return { ingestOrigin, hecOrigin, health, fellBackToSpoolPort };
 }
 
+/**
+ * Discover the live HTTP `/ingest` URL from a nano instance (handling `nano/spool` dedicated
+ * `:18080` / `NANO_INGEST_PUBLIC_BASE_URL` front doors where the UI/API port returns 404 on
+ * `/ingest`). Returns `undefined` when discovery is unavailable so callers can fall back cleanly.
+ */
+export async function discoverHttpIngestUrl(
+  client: NanoClient | undefined,
+  appUrl: string,
+): Promise<string | undefined> {
+  if (!client) return undefined;
+  let serverVersion: string | undefined;
+  let discoveredEndpoint: { base_url: string; hec_url: string; configured?: boolean } | undefined;
+  try {
+    const caps = await client.capabilities();
+    serverVersion = caps.version;
+  } catch {
+    /* optional */
+  }
+  try {
+    const ep = await client.ingestEndpoint();
+    if (ep?.base_url && ep?.hec_url) discoveredEndpoint = ep;
+  } catch {
+    /* optional */
+  }
+  if (!serverVersion && !discoveredEndpoint) return undefined;
+  try {
+    const resolved = await resolveAndProbeIngestHealth({
+      appUrl,
+      serverVersion,
+      discoveredEndpoint,
+    });
+    if (resolved.ingestOrigin) {
+      return `${resolved.ingestOrigin.replace(/\/+$/, "")}/ingest`;
+    }
+  } catch {
+    /* fall back to static candidates */
+  }
+  return undefined;
+}
+
 export interface PreflightCommandOptions {
   url?: string;
   apiKey?: string;

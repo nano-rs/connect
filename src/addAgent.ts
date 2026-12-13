@@ -16,6 +16,7 @@ import { buildIngestEnvFile, MTLS_SECRET_FILES, mtlsArtifacts, type NanoUplink, 
 import { ID_RE, parseHostPort } from "./core/target.js";
 import { NanoApiError } from "./core/types.js";
 import { DEFAULT_IMAGE, type Target } from "./core/vector.js";
+import { discoverHttpIngestUrl } from "./preflight.js";
 
 /** Short transport description for the generated READMEs. */
 function transportDoc(uplink: NanoUplink): string {
@@ -195,11 +196,16 @@ async function resolveAgentUplink(
         /* optional */
       }
     }
+    const client = conn.apiKey ? new NanoClient(conn.baseUrl, { apiKey: conn.apiKey }) : undefined;
+    const discoveredIngestUrl =
+      !opts.ingestUrl && !conn.ingestUrl && (opts.transport ?? "native").toLowerCase() === "http"
+        ? await discoverHttpIngestUrl(client, conn.baseUrl)
+        : undefined;
     return resolveUplink({
       baseUrl: conn.baseUrl,
       target: { host: nanoHost, port: detectedPort },
       opts: { ...opts, serverCaPem },
-      savedIngestUrl: conn.ingestUrl,
+      savedIngestUrl: conn.ingestUrl ?? discoveredIngestUrl,
       ingestToken: opts.ingestToken ?? conn.ingestToken,
     });
   };
