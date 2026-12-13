@@ -665,3 +665,47 @@ test("probeIngestHealth, probeOtlpEndpoints, sendHecTestEvent & probeTcpPort cov
     ]);
   }
 });
+
+test("discoverHttpIngestUrl resolves nano/spool ingest endpoint instead of UI/API port", async () => {
+  const { discoverHttpIngestUrl } = await import("../preflight.js");
+  const { NanoClient } = await import("./api.js");
+  const spoolIngest = createHttpServer((req, res) => {
+    if (req.url === "/readyz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ready", ready: true, parsers_loaded: 64 }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => spoolIngest.listen(0, "127.0.0.1", () => r()));
+  const ingestPort = (spoolIngest.address() as AddressInfo).port;
+  const ingestOrigin = `http://127.0.0.1:${ingestPort}`;
+
+  const appServer = createHttpServer((req, res) => {
+    if (req.url === "/api/capabilities") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ edition: "enterprise", version: "2.6.0", capabilities: {} }));
+      return;
+    }
+    if (req.url === "/api/log-sources/ingest-endpoint") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ base_url: ingestOrigin, hec_url: ingestOrigin, configured: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => appServer.listen(0, "127.0.0.1", () => r()));
+  const appPort = (appServer.address() as AddressInfo).port;
+  const appOrigin = `http://127.0.0.1:${appPort}`;
+
+  try {
+    const client = new NanoClient(appOrigin, { apiKey: "test-key" });
+    const discovered = await discoverHttpIngestUrl(client, appOrigin);
+    assert.equal(discovered, `${ingestOrigin}/ingest`);
+  } finally {
+    await Promise.all([
+      new Promise<void>((r) => spoolIngest.close(() => r())),
+      new Promise<void>((r) => appServer.close(() => r())),
+    ]);
+  }
+});

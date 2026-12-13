@@ -6,7 +6,7 @@ import { resolveSavedConnection } from "./core/connection.js";
 import { selectSyslogSources } from "./selectSources.js";
 import { buildIngestEnvFile, MTLS_SECRET_FILES, mtlsArtifacts, resolveUplink } from "./core/uplink.js";
 import { validateHost, validatePort } from "./core/target.js";
-import { preflightNativeUplink } from "./preflight.js";
+import { discoverHttpIngestUrl, preflightNativeUplink } from "./preflight.js";
 import {
   buildDockerCompose,
   buildReadme,
@@ -87,11 +87,16 @@ export async function runAddSource(opts: AddSourceOptions): Promise<void> {
   const nanoHost = opts.vectorHost ?? new URL(conn.baseUrl).hostname;
   const nanoPort = validatePort(Number(opts.vectorPort ?? detectedVectorPort), "--vector-port");
 
+  const discoveredIngestUrl =
+    !opts.ingestUrl && !conn.ingestUrl && (opts.transport ?? "native").toLowerCase() === "http"
+      ? await discoverHttpIngestUrl(client, conn.baseUrl)
+      : undefined;
+
   const uplink = resolveUplink({
     baseUrl: conn.baseUrl,
     target: { host: nanoHost, port: nanoPort },
     opts: { ...opts, serverCaPem },
-    savedIngestUrl: conn.ingestUrl,
+    savedIngestUrl: conn.ingestUrl ?? discoveredIngestUrl,
     ingestToken: opts.ingestToken ?? conn.ingestToken,
   });
 
