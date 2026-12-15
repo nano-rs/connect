@@ -116,7 +116,7 @@ bash connect.sh add-source --sources cisco_asa --transport hec --ingest-url http
 
 ## Transports
 
-`nano/spool` serves **all four ingest front doors natively** — with zero
+`nano/spool` serves **all four ingest front doors natively**, with zero
 external Vector sidecar required on the server side:
 
 | Transport | Destination (`nano/spool`) | Destination (ClickHouse) | Auth |
@@ -154,7 +154,7 @@ The local side of a syslog collector is one listener per source: UDP/TCP syslog
 for network devices (`--sources pfsense:tcp` picks the mode), or an HTTP push
 listener (`:http`) for application sources. Built-in sources keep their usual
 ports (`list-sources --builtin-only`); other sources get a stable port derived
-from the name in 5600–5699. Listeners have no local authentication: keep them on
+from the name in 5600-5699. Listeners have no local authentication: keep them on
 a trusted network.
 
 `--target host:9000` on `add-agent` generates an offline agent that forwards to a
@@ -234,7 +234,7 @@ are already enabled on the instance are connectable whatever their transport
   there are none.
 - `verify --evidence-file FILE --wait-seconds 120` checks one marker per real
   request sent through a collector. The file has one `source marker` pair per
-  line; markers are 8–128 letters, digits, `_` or `-`, distinct per request.
+  line; markers are 8 to 128 letters, digits, `_` or `-`, distinct per request.
   Each marker must be found under its source within the deadline.
 
 In Search, `metadata.log_source="cisco_asa" | stats count by class_name` shows
