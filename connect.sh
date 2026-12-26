@@ -389,7 +389,12 @@ resolve_ingest() {
       http) INGEST_URL=$from/ingest ;;
       otlp) INGEST_URL=$from/otlp ;;
       hec)
-        if [ -n "$hec" ] && [ -n "$base" ] && [ "$from" = "$(origin_of "$base")" ]; then
+        if [ -n "$INGEST_BASE" ] && is_nanospool_version "$SERVER_VERSION"; then
+          # nano/spool serves HTTP, HEC and OTLP on one origin. An explicit
+          # --ingest-base wins over a discovered hec_url port (the server may
+          # advertise a default ingest port the operator has relocated).
+          INGEST_URL=$from
+        elif [ -n "$hec" ] && [ -n "$base" ] && [ "$from" = "$(origin_of "$base")" ]; then
           INGEST_URL=$hec
         elif [ -n "$hec" ] && [ -n "$hec_port" ] && [ "$hec_port" != "$base_port" ]; then
           # Separate HEC listener port (e.g. ClickHouse :8088/:18088), on the chosen ingest host.
@@ -412,6 +417,7 @@ resolve_ingest() {
   INGEST_URL=${INGEST_URL%/}; url_check "$INGEST_URL"
   INGEST_ORIGIN=$(origin_of "${from:-$INGEST_URL}")
   if [ "$TRANSPORT" = hec ]; then HEC_ORIGIN=$(origin_of "$INGEST_URL")
+  elif [ -n "$INGEST_BASE" ] && is_nanospool_version "$SERVER_VERSION"; then HEC_ORIGIN=$INGEST_ORIGIN
   elif [ -n "$INGEST_BASE" ] && [ -n "$hec" ] && [ "$(port_of "$hec")" = "$(port_of "$base")" ]; then HEC_ORIGIN=$INGEST_ORIGIN
   elif [ -n "$hec" ]; then HEC_ORIGIN=$(origin_of "$hec")
   else HEC_ORIGIN=$INGEST_ORIGIN

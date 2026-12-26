@@ -283,6 +283,15 @@ with tempfile.TemporaryDirectory(prefix='connect-tests-') as td:
     p=run('health',extra=spool)
     assert '2.5.0-rc.1 (nano/spool)' in p.stdout and 'Ingest nano/spool' in p.stdout and 'Vector Native v2 mTLS: enabled=true' in p.stdout and 'health passed (nano/spool 2.5.0-rc.1)' in p.stdout,p.stdout
     run('health',extra=dict(spool,MOCK_READYZ_FAIL='1'),ok=False)
+    # Regression: the server advertises hec_url on a port the operator has relocated
+    # (base_url==app, hec_url==:18080), but --ingest-base names the real spool origin.
+    # nano/spool serves HEC on that one origin, so --ingest-base must win for the HEC
+    # health probe across every transport, not just --transport hec.
+    hec_divergent=dict(spool,MOCK_INGEST_BASE='http://127.0.0.1:3000',MOCK_HEC_URL='http://127.0.0.1:18080')
+    for tr in (('health',),('preflight','--transport','otlp'),('preflight','--transport','http')):
+        p=run(*tr,'--ingest-base','http://127.0.0.1:18082',extra=hec_divergent)
+        assert 'Splunk HEC (http://127.0.0.1:18082/services/collector/health): healthy' in p.stdout,(tr,p.stdout)
+        assert ':18080/services/collector/health' not in p.stdout,(tr,p.stdout)
     p=run('preflight','--transport','otlp',extra=spool)
     assert 'OTLP/HTTP' in p.stdout and 'preflight passed (nano/spool 2.5.0-rc.1)' in p.stdout,p.stdout
     # ClickHouse backwards-compatible health check (no /readyz, no /vector-native/status, HEC healthy)
